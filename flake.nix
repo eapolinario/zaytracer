@@ -18,6 +18,7 @@
             zig
             zls  # Zig Language Server (optional, for IDE support)
             nixd
+            uv
           ];
 
           shellHook = ''

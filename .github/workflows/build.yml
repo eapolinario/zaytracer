@@ -35,3 +35,21 @@ jobs:
         name: preview-image
         path: image.ppm
         if-no-files-found: error
+
+    # Issue-24 smoke: fetch and checksum only the 69k-triangle bunny model,
+    # then render it at 320x180/16 spp with ReleaseFast and single-threading.
+    # The Make target also runs ppm_inspect metrics and the zero-black probe.
+    - name: Fetch and verify glass bunny model
+      run: nix develop --command make models-bunny
+
+    - name: Glass bunny deterministic smoke
+      run: nix develop --command make glass-bunny-smoke
+
+    - name: Upload glass bunny smoke artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: glass-bunny-smoke
+        path: |
+          glass-bunny-smoke.ppm
+          glass-bunny-smoke.png
+        if-no-files-found: error

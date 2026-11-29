@@ -1,7 +1,8 @@
 .PHONY: help build build-debug build-release build-preview \
         run run-debug run-release run-both preview scenes \
         bench bench-debug bench-release bench-both clean test png view \
-        models models-verify
+        models models-bunny models-verify glass-bunny-smoke \
+        test-glass-bunny-preview-preservation
 
 # Default target
 .DEFAULT_GOAL := help
@@ -18,6 +19,13 @@ IO ?= threaded
 # Preview quality settings (fast iteration)
 PREVIEW_WIDTH ?= 400
 PREVIEW_SAMPLES ?= 10
+
+# Deterministic glass-bunny CI smoke render. This is deliberately small: the
+# model and caustic pass get real coverage without turning CI into a final-quality render.
+GLASS_BUNNY_WIDTH ?= 320
+GLASS_BUNNY_SAMPLES ?= 16
+GLASS_BUNNY_PROBE_X ?= 160
+GLASS_BUNNY_PROBE_Y ?= 90
 
 # Which render the png/view targets act on: image, image-debug or image-release
 IMAGE ?= image
@@ -76,9 +84,12 @@ help:
 	@echo "Utility targets:"
 	@echo "  make clean              - Clean build artifacts and images"
 	@echo "  make test               - Run unit tests"
+	@echo "  make test-glass-bunny-preview-preservation - Verify smoke preview restoration"
 	@echo "  make scenes             - List the available scenes"
 	@echo "  make models             - Fetch the models in models/manifest.tsv (sha256 verified)"
+	@echo "  make models-bunny       - Fetch and verify only the glass-bunny model"
 	@echo "  make models-verify      - Re-check fetched models against the manifest"
+	@echo "  make glass-bunny-smoke  - Deterministic ReleaseFast bunny render + smoke checks"
 	@echo "  make png                - Convert an existing render to PNG"
 	@echo "  make view               - Convert to PNG and open in the image viewer"
 	@echo "  make help               - Show this help message"
@@ -107,6 +118,7 @@ help:
 	@echo "  make preview SCENE=glass-dragon    # xyzrgb_dragon.obj, 249,882 tris"
 	@echo "  make preview SCENE=glass-bunny     # stanford-bunny.obj, 69,451 tris"
 	@echo "  make preview SCENE=spot            # spot.obj, 5,856 tris"
+	@echo "  make glass-bunny-smoke             # 320x180, 16 spp, single-threaded ReleaseFast"
 
 # Build targets
 build: build-debug
@@ -234,11 +246,17 @@ clean:
 	rm -rf zig-cache zig-out .zig-cache
 	rm -f image.ppm image-debug.ppm image-release.ppm
 	rm -f image.png image-debug.png image-release.png
+	rm -f glass-bunny-smoke.ppm glass-bunny-smoke.png
 	@echo "Clean complete!"
 
 # Run tests
 test:
 	zig build test
+
+# Exercise glass-bunny-smoke with success and expected-failure paths while
+# checking that an existing image.ppm preview is restored byte-for-byte.
+test-glass-bunny-preview-preservation:
+	./tools/test_glass_bunny_preview_preservation.sh
 
 # Fetch the models listed in models/manifest.tsv that are not already present,
 # and verify each against its sha256 before putting it in place. Models large
@@ -267,6 +285,89 @@ models:
 		mv "$$dest.part" "$$dest"; \
 		echo "ok     $$name"; \
 	done < $(MANIFEST)
+
+# Fetch and verify just the small bunny model. This keeps CI smoke coverage
+# from downloading the much larger dragon or the spot model.
+models-bunny:
+	@set -e; \
+	name="stanford-bunny.obj"; \
+	tab=$$(printf '\t'); \
+	found=0; \
+	while IFS="$$tab" read -r manifest_name url sum rest; do \
+		case "$$manifest_name" in ''|\#*) continue ;; esac; \
+		if [ "$$manifest_name" = "$$name" ]; then found=1; break; fi; \
+	done < $(MANIFEST); \
+	if [ $$found -ne 1 ]; then echo "Error: $$name is not listed in $(MANIFEST)" >&2; exit 1; fi; \
+	if [ -z "$$url" ] || [ -z "$$sum" ]; then \
+		echo "Error: $(MANIFEST): entry '$$name' is missing a url or a sha256" >&2; exit 1; \
+	fi; \
+	dest="$(MODELS_DIR)/$$name"; \
+	if [ -f "$$dest" ]; then \
+		actual=$$($(SHA256) "$$dest" | cut -d' ' -f1); \
+		if [ "$$actual" != "$$sum" ]; then \
+			echo "BAD    $$name ($$actual)" >&2; \
+			echo "  expected $$sum" >&2; exit 1; \
+		fi; \
+		echo "ok     $$name"; \
+	else \
+		echo "fetch  $$name"; \
+		curl -fL --progress-bar -o "$$dest.part" "$$url"; \
+		actual=$$($(SHA256) "$$dest.part" | cut -d' ' -f1); \
+		if [ "$$actual" != "$$sum" ]; then \
+			rm -f "$$dest.part"; \
+			echo "Error: $$name does not match its checksum" >&2; \
+			echo "  expected $$sum" >&2; \
+			echo "  actual   $$actual" >&2; exit 1; \
+		fi; \
+		mv "$$dest.part" "$$dest"; \
+		echo "ok     $$name"; \
+	fi
+
+# Deterministic ReleaseFast glass-bunny coverage: small image, representative
+# PPM metrics, PNG snapshot, and a probe that rejects pure-black roulette exits.
+# Usage (matching CI): make glass-bunny-smoke
+glass-bunny-smoke: models-bunny
+	@set -e; \
+	echo "Building deterministic glass-bunny smoke ($(GLASS_BUNNY_WIDTH)px, $(GLASS_BUNNY_SAMPLES) spp)..."; \
+	backup=$$(mktemp); had_preview=0; backup_ready=0; probe_log=; \
+	restore_preview() { \
+		status=$$?; \
+		trap - EXIT HUP INT TERM; \
+		if [ -n "$$probe_log" ]; then rm -f "$$probe_log"; fi; \
+		if [ $$had_preview -eq 1 ] && [ $$backup_ready -eq 1 ]; then \
+			restore_tmp="$$backup.restore"; rm -f "$$restore_tmp"; \
+			if cp "$$backup" "$$restore_tmp" && mv -f "$$restore_tmp" image.ppm; then :; else \
+				echo "Error: failed to restore image.ppm preview" >&2; status=1; \
+			fi; \
+		elif [ $$had_preview -eq 0 ]; then \
+			rm -f image.ppm; \
+		fi; \
+		rm -f "$$backup" "$$backup.restore"; \
+		exit $$status; \
+	}; \
+	trap restore_preview EXIT; \
+	trap 'exit 129' HUP; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	if [ -f image.ppm ]; then \
+		had_preview=1; \
+		if cp image.ppm "$$backup"; then backup_ready=1; else exit 1; fi; \
+	fi; \
+	zig build -Doptimize=ReleaseFast -Dmultithreading=false -Dwidth=$(GLASS_BUNNY_WIDTH) -Dsamples=$(GLASS_BUNNY_SAMPLES) -Dio=threaded; \
+	rm -f glass-bunny-smoke.ppm glass-bunny-smoke.png; \
+	./zig-out/bin/zaytracer --scene=glass-bunny; \
+	mv image.ppm glass-bunny-smoke.ppm; \
+	uv run tools/ppm_inspect.py glass-bunny-smoke.ppm --stats-grid 4x3; \
+	uv run tools/ppm_inspect.py glass-bunny-smoke.ppm --out glass-bunny-smoke.png; \
+	probe_log=$$(mktemp); \
+	./zig-out/bin/zaytracer --scene=glass-bunny --probe=$(GLASS_BUNNY_PROBE_X),$(GLASS_BUNNY_PROBE_Y) >$$probe_log 2>&1; \
+	cat $$probe_log; \
+	if ! grep -F '(0 of them returning pure black)' $$probe_log >/dev/null; then \
+		echo "Error: glass-bunny probe reported pure-black roulette terminations" >&2; \
+		rm -f $$probe_log; probe_log=; exit 1; \
+	fi; \
+	rm -f $$probe_log; probe_log=; \
+	echo "glass-bunny probe: no pure-black roulette terminations"
 
 # Re-check the models already on disk against the manifest.
 models-verify:
