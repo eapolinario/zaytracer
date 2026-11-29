@@ -170,6 +170,77 @@ zig build run -Dio=single_threaded
 zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=10 -- --scene=glass-dragon
 ```
 
+### Adaptive per-pixel sampling
+
+Fixed `-Dsamples=N` rendering is the default and is unchanged unless adaptive
+mode is explicitly enabled:
+
+```bash
+zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=20 -- \
+  --adaptive --adaptive-min=4 --adaptive-max=20 --adaptive-threshold=0.05
+```
+
+| CLI option | Default | Description |
+| --- | --- | --- |
+| `--adaptive` | off | Enables variance-aware per-pixel sampling; it must be present explicitly |
+| `--adaptive-min=<n>` | `min(4, -Dsamples)` | Samples every pixel at least this many times; bounded by `-Dsamples` |
+| `--adaptive-max=<n>` | `-Dsamples` | Hard upper bound for adaptive samples in each pixel; bounded by `-Dsamples` |
+| `--adaptive-threshold=<x>` | `0.05` | Converges when relative luminance standard deviation is at or below this value |
+
+Both adaptive bounds must be at or below the fixed `-Dsamples` budget. The CLI
+rejects `--adaptive-min` or `--adaptive-max` above that budget; it also rejects
+an inverted range, zero minimum, negative threshold, and NaN or infinite
+threshold values. The threshold must be finite and non-negative.
+
+The renderer starts with `--adaptive-min`, measures the luminance distribution,
+and stops when the pixel converges or reaches `--adaptive-max`. Black pixels
+and pixels whose samples have exactly equal brightness therefore converge at
+the minimum; unusually bright pixels are judged by relative sample deviation,
+not by absolute brightness. The threshold is a quality/speed tradeoff: values
+near zero spend more samples to resolve noise, while larger values converge
+earlier and can leave speckle.
+
+### Reproducibility and seeds
+
+The photon pass uses seed `12345`. Single-threaded camera rendering starts with
+seed `42`, so `-Dmultithreading=false` is reproducible for the same executable,
+options, scene and model files. Multithreaded camera rendering gives each
+worker a separate seed (`42 + thread_id * 12345`) and feeds it tiles from a
+shared queue. The output is therefore deterministic only when the same number
+of workers claims tiles in the same order; scheduling differences, CPU-count
+changes and worker timing can change which seed sees a pixel or sample
+sequence. The adaptive loop may also stop at different sample counts for a
+scheduling-induced sequence, so use `-Dmultithreading=false` for exact comparisons.
+There is currently no user-facing RNG seed override.
+
+### Adaptive render comparison
+
+For a practical small comparison on the existing scenes, render the Cornell box
+fixed and adaptive at preview size:
+
+```bash
+zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=20 -Dmultithreading=false -- --scene=cornell-box
+cp image.ppm /tmp/cornell-fixed.ppm
+zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=20 -Dmultithreading=false -- \
+  --scene=cornell-box --adaptive --adaptive-min=4 --adaptive-max=20 --adaptive-threshold=0.05
+cp image.ppm /tmp/cornell-adaptive.ppm
+```
+
+A 400×400 Cornell-box preview with `-Dsamples=20` and
+`-Dmultithreading=false` gave fixed/adaptive mean RGB values of 104.905 and
+104.798, with mean absolute channel difference 7.647 over 480,000 channels.
+The adaptive and fixed PPM files were not byte-identical, as expected; at this
+low threshold/noise level the Cornell-box comparison spent about the same wall
+time (roughly 90 seconds for each pass), so this scene demonstrates quality
+tradeoff rather than a guaranteed speedup.
+
+Adaptive rendering spends less work on uniform and zero-radiance pixels, while
+leaving noisy pixels to approach the fixed maximum. Its result is not pixel-for-
+pixel identical to fixed rendering with the same `-Dsamples`: thresholding uses
+a different stopping point and fewer independent samples on converged pixels.
+Adaptive mode preserves the fixed maximum as a hard bound, so it cannot use
+more samples than `--adaptive-max` even if a pixel remains noisy.
+
 ### About `-Dio`
 
 `std.Io` is an interface, so the backing implementation is selectable:
