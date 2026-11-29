@@ -29,6 +29,13 @@ jobs:
     - name: Build and run preview
       run: nix develop --command make preview
 
+    - name: Upload preview image
+      uses: actions/upload-artifact@v4
+      with:
+        name: preview-image
+        path: image.ppm
+        if-no-files-found: error
+
     # Issue-24 smoke: fetch and checksum only the 69k-triangle bunny model,
     # then render it at 320x180/16 spp with ReleaseFast and single-threading.
     # The Make target also runs ppm_inspect metrics and the zero-black probe.
@@ -45,11 +52,4 @@ jobs:
         path: |
           glass-bunny-smoke.ppm
           glass-bunny-smoke.png
-        if-no-files-found: error
-
-    - name: Upload preview image
-      uses: actions/upload-artifact@v4
-      with:
-        name: preview-image
-        path: image.ppm
         if-no-files-found: error

@@ -320,22 +320,37 @@ models-bunny:
 # PPM metrics, PNG snapshot, and a probe that rejects pure-black roulette exits.
 # Usage (matching CI): make glass-bunny-smoke
 glass-bunny-smoke: models-bunny
-	@echo "Building deterministic glass-bunny smoke ($(GLASS_BUNNY_WIDTH)px, $(GLASS_BUNNY_SAMPLES) spp)..."
-	zig build -Doptimize=ReleaseFast -Dmultithreading=false -Dwidth=$(GLASS_BUNNY_WIDTH) -Dsamples=$(GLASS_BUNNY_SAMPLES) -Dio=threaded
-	@rm -f image.ppm glass-bunny-smoke.ppm glass-bunny-smoke.png
-	./zig-out/bin/zaytracer --scene=glass-bunny
-	@mv image.ppm glass-bunny-smoke.ppm
-	uv run tools/ppm_inspect.py glass-bunny-smoke.ppm --stats-grid 4x3
-	uv run tools/ppm_inspect.py glass-bunny-smoke.ppm --out glass-bunny-smoke.png
 	@set -e; \
+	echo "Building deterministic glass-bunny smoke ($(GLASS_BUNNY_WIDTH)px, $(GLASS_BUNNY_SAMPLES) spp)..."; \
+	backup=$$(mktemp); had_preview=0; probe_log=; \
+	if [ -f image.ppm ]; then mv image.ppm $$backup; had_preview=1; fi; \
+	restore_preview() { \
+		status=$$?; \
+		trap - EXIT HUP INT TERM; \
+		rm -f image.ppm; \
+		if [ $$had_preview -eq 1 ]; then mv $$backup image.ppm; fi; \
+		rm -f $$backup; \
+		if [ -n "$$probe_log" ]; then rm -f $$probe_log; fi; \
+		exit $$status; \
+	}; \
+	trap restore_preview EXIT; \
+	trap 'exit 129' HUP; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	zig build -Doptimize=ReleaseFast -Dmultithreading=false -Dwidth=$(GLASS_BUNNY_WIDTH) -Dsamples=$(GLASS_BUNNY_SAMPLES) -Dio=threaded; \
+	rm -f glass-bunny-smoke.ppm glass-bunny-smoke.png; \
+	./zig-out/bin/zaytracer --scene=glass-bunny; \
+	mv image.ppm glass-bunny-smoke.ppm; \
+	uv run tools/ppm_inspect.py glass-bunny-smoke.ppm --stats-grid 4x3; \
+	uv run tools/ppm_inspect.py glass-bunny-smoke.ppm --out glass-bunny-smoke.png; \
 	probe_log=$$(mktemp); \
 	./zig-out/bin/zaytracer --scene=glass-bunny --probe=$(GLASS_BUNNY_PROBE_X),$(GLASS_BUNNY_PROBE_Y) >$$probe_log 2>&1; \
 	cat $$probe_log; \
 	if ! grep -F '(0 of them returning pure black)' $$probe_log >/dev/null; then \
 		echo "Error: glass-bunny probe reported pure-black roulette terminations" >&2; \
-		rm -f $$probe_log; exit 1; \
+		rm -f $$probe_log; probe_log=; exit 1; \
 	fi; \
-	rm -f $$probe_log; \
+	rm -f $$probe_log; probe_log=; \
 	echo "glass-bunny probe: no pure-black roulette terminations"
 
 # Re-check the models already on disk against the manifest.
