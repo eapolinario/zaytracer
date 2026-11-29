@@ -286,9 +286,10 @@ mean L=0.3263  max L=25.1404  peak/mean=77.0x  relative deviation=5.88
 
 `n.ng` is the cosine between the shading normal and the triangle's own normal:
 `1.000` is a flat-shaded hit, and anything much below it means light is being
-bent about a normal the surface does not have. The sample count comes from
-`-Dsamples`; full traces stop after the first twelve so the output stays
-readable.
+bent about a normal the surface does not have. The `entering` field uses the
+triangle's geometric side, while the `NORMAL FLIP` flag separately identifies
+when the shading normal disagreed. The sample count comes from `-Dsamples`; full
+traces stop after the first twelve so the output stays readable.
 
 The termination tallies are worth reading closely. A path ended by roulette
 brings back only what the surface it died on contributed locally, and a
