@@ -257,6 +257,13 @@ fn bendRay(unit_direction: Vec3, n: Vec3, etai_over_etat: f64, rng: std.Random) 
     return .{ .direction = refract(unit_direction, n, etai_over_etat), .transmitted = true };
 }
 
+/// Map a material IOR into the ratio for a ray crossing a geometric surface.
+/// An entering ray goes from air to the material; an exiting ray goes the
+/// opposite way, so the ratios are reciprocal and use only the geometric side.
+fn dielectricIorRatio(refraction_index: f64, geometric_front_face: bool) f64 {
+    return if (geometric_front_face) (1.0 / refraction_index) else refraction_index;
+}
+
 // ============================================================================
 // Material
 // ============================================================================
@@ -372,7 +379,7 @@ const Material = struct {
                 // have happened -- a bright or black pixel among its
                 // neighbours, which is what the speckle on a smooth-shaded
                 // dielectric is made of.
-                const ri = if (rec.geometric_front_face) (1.0 / self.refraction_index) else self.refraction_index;
+                const ri = dielectricIorRatio(self.refraction_index, rec.geometric_front_face);
 
                 // The triangle's own normal is the physical surface. Choose it
                 // before Fresnel so reflection, refraction, and total internal
@@ -3515,6 +3522,10 @@ const Scene = struct {
     name: []const u8,
     description: []const u8,
     build: SceneBuildFn,
+    /// Fetched meshes used by this registered scene. No default is intentional:
+    /// every registry entry must explicitly declare whether it fetches models,
+    /// so adding a scene cannot silently evade manifest coverage.
+    fetched_model_paths: []const []const u8,
 };
 
 /// Rendered when `--scene` is not given. Must only use models committed to the
@@ -3553,26 +3564,31 @@ const scenes = [_]Scene{
         .name = "cover",
         .description = "Ray Tracing in One Weekend cover: random spheres, a diamond teapot and a cube",
         .build = buildCoverScene,
+        .fetched_model_paths = &.{},
     },
     .{
         .name = "cornell-box",
         .description = "Closed Cornell box lit by a ceiling panel, with a glass and a metal sphere",
         .build = buildCornellBoxScene,
+        .fetched_model_paths = &.{},
     },
     .{
         .name = "glass-dragon",
         .description = "XYZ RGB Asian Dragon in glass, 250k triangles (needs 'make models')",
         .build = buildGlassDragonScene,
+        .fetched_model_paths = &.{dragon_model_path},
     },
     .{
         .name = "glass-bunny",
         .description = "Stanford bunny in glass, 69k triangles: the quick caustic scene (needs 'make models')",
         .build = buildGlassBunnyScene,
+        .fetched_model_paths = &.{bunny_model_path},
     },
     .{
         .name = "spot",
         .description = "Spot the cow under a daylit sky, with a glass sphere for company (needs 'make models')",
         .build = buildSpotScene,
+        .fetched_model_paths = &.{spot_model_path},
     },
 };
 
@@ -3812,6 +3828,48 @@ const StudioOptions = struct {
     photons: PhotonBudget = .{},
 };
 
+/// The resolved geometry and light values for a studio panel.
+/// buildStudioScene is the only constructor; tests and future callers can
+/// therefore inspect the exact area, radiance, and flux represented at once.
+const StudioPanelSpec = struct {
+    corner: Point3,
+    u: Vec3,
+    v: Vec3,
+    radiance: Color,
+    intensity: f64,
+
+    fn area(self: StudioPanelSpec) f64 {
+        return length(cross(self.u, self.v));
+    }
+
+    fn material(self: StudioPanelSpec) Material {
+        const hue = if (self.intensity > 0.0) div(self.radiance, self.intensity) else Color{ 1, 1, 1 };
+        return Material.diffuseLight(hue, self.intensity);
+    }
+
+    fn light(self: StudioPanelSpec) Light {
+        return Light.quadLight(self.corner, self.u, self.v, self.radiance);
+    }
+};
+
+fn makeStudioPanelSpec(model_box: AABB, center: Point3, reach: f64, options: StudioOptions) StudioPanelSpec {
+    const panel_side = reach * options.panel_scale;
+    const panel_corner = Point3{
+        center[0] - panel_side / 2.0,
+        model_box.y.max + reach * 0.9,
+        center[2] - panel_side / 2.0,
+    };
+
+    const brightest = @max(@max(options.emission[0], options.emission[1]), options.emission[2]);
+    return .{
+        .corner = panel_corner,
+        .u = Vec3{ panel_side, 0, 0 },
+        .v = Vec3{ 0, 0, panel_side },
+        .radiance = options.emission,
+        .intensity = brightest,
+    };
+}
+
 /// One model on a floor under a panel, against a near-black sky.
 ///
 /// Lit this way rather than by daylight because an open, sky-lit field washes
@@ -3879,18 +3937,9 @@ fn buildStudioScene(
     };
 
     // A panel over the model, high enough to light the floor around it.
-    const panel_side = reach * options.panel_scale;
-    const panel_corner = Point3{
-        center[0] - panel_side / 2.0,
-        model_box.y.max + reach * 0.9,
-        center[2] - panel_side / 2.0,
-    };
-    const panel_u = Vec3{ panel_side, 0, 0 };
-    const panel_v = Vec3{ 0, 0, panel_side };
-
-    const brightest = @max(@max(options.emission[0], options.emission[1]), options.emission[2]);
-    try scene.addQuad(panel_corner, panel_u, panel_v, Material.diffuseLight(div(options.emission, brightest), brightest));
-    try scene.addLight(Light.quadLight(panel_corner, panel_u, panel_v, options.emission));
+    const panel = makeStudioPanelSpec(model_box, center, reach, options);
+    try scene.addQuad(panel.corner, panel.u, panel.v, panel.material());
+    try scene.addLight(panel.light());
 
     return scene;
 }
@@ -4795,42 +4844,52 @@ test "the scene registry answers only for names it knows" {
     }
 }
 
-test "every fetched model a scene asks for is in the manifest" {
+test "every registered fetched model is in the manifest" {
     // Embedded rather than read at run time: this is a question about the
-    // repository, not about what happens to be on this machine, and a scene
-    // pointing at a model no one can fetch should fail the build.
+    // repository, not about what happens to be on this machine. Model-backed
+    // scenes declare their fetched paths in the scene registry; the test walks
+    // that metadata instead of maintaining a separate hard-coded model list.
+    // Static interprocedural detection of paths hidden inside build functions
+    // is the unavoidable limitation here, so the required registry field is
+    // the compile-time guard that every registered scene must acknowledge.
     const manifest = @embedFile("models_manifest");
+    const prefix = "models/";
 
-    const fetched = [_][]const u8{ dragon_model_path, bunny_model_path, spot_model_path };
+    var registered_count: usize = 0;
+    for (&scenes) |scene| {
+        for (scene.fetched_model_paths) |path| {
+            registered_count += 1;
+            try std.testing.expect(std.mem.startsWith(u8, path, prefix));
+            const filename = path[prefix.len..];
 
-    for (fetched) |path| {
-        // The manifest names files; the scenes name paths under models/.
-        const prefix = "models/";
-        try std.testing.expect(std.mem.startsWith(u8, path, prefix));
-        const filename = path[prefix.len..];
+            var listed = false;
+            var lines = std.mem.splitScalar(u8, manifest, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0 or line[0] == '#') continue;
+                var fields = std.mem.splitScalar(u8, line, '\t');
+                const name = fields.next() orelse continue;
+                if (std.mem.eql(u8, std.mem.trim(u8, name, " \r"), filename)) {
+                    // A url and a checksum, or `make models` cannot act on it.
+                    const url = fields.next() orelse return error.ManifestEntryMissingUrl;
+                    const sum = std.mem.trim(u8, fields.next() orelse return error.ManifestEntryMissingChecksum, " \r");
+                    try std.testing.expect(url.len > 0);
+                    try std.testing.expectEqual(@as(usize, 64), sum.len);
+                    for (sum) |c| {
+                        try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+                    }
+                    listed = true;
+                    break;
+                }
+            }
 
-        var listed = false;
-        var lines = std.mem.splitScalar(u8, manifest, '\n');
-        while (lines.next()) |line| {
-            if (line.len == 0 or line[0] == '#') continue;
-            var fields = std.mem.splitScalar(u8, line, '\t');
-            const name = fields.next() orelse continue;
-            if (std.mem.eql(u8, std.mem.trim(u8, name, " \r"), filename)) {
-                // A url and a checksum, or `make models` cannot act on it.
-                const url = fields.next() orelse return error.ManifestEntryMissingUrl;
-                const sum = fields.next() orelse return error.ManifestEntryMissingChecksum;
-                try std.testing.expect(url.len > 0);
-                try std.testing.expectEqual(@as(usize, 64), std.mem.trim(u8, sum, " \r").len);
-                listed = true;
-                break;
+            if (!listed) {
+                std.debug.print("scene '{s}' uses model '{s}', but it is not in models/manifest.tsv\n", .{ scene.name, filename });
+                return error.ModelNotInManifest;
             }
         }
-
-        if (!listed) {
-            std.debug.print("model '{s}' is used by a scene but not listed in models/manifest.tsv\n", .{filename});
-            return error.ModelNotInManifest;
-        }
     }
+
+    try std.testing.expect(registered_count > 0);
 }
 
 test "a light emits from one face and scatters nothing" {
@@ -4951,6 +5010,234 @@ test "bendRay reports transmission that matches the side it sent the ray to" {
             }
         }
     }
+}
+
+test "dielectric enters and exits across the geometric far side" {
+    const glass = Material.dielectric(1.5);
+    const sphere = Sphere.init(Point3{ 0, 0, 0 }, 1.0, glass);
+
+    var enter_rec: HitRecord = undefined;
+    try std.testing.expect(sphere.hit(
+        Ray.init(Point3{ 0, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Interval{ .min = 0.001, .max = 100 },
+        &enter_rec,
+    ));
+    try std.testing.expect(enter_rec.geometric_front_face);
+
+    var exit_rec: HitRecord = undefined;
+    try std.testing.expect(sphere.hit(
+        Ray.init(Point3{ 0, 0, -1 }, Vec3{ 0, 0, 1 }),
+        Interval{ .min = 0.001, .max = 100 },
+        &exit_rec,
+    ));
+    try std.testing.expect(!exit_rec.geometric_front_face);
+
+    var prng = std.Random.DefaultPrng.init(19);
+    const rng = prng.random();
+
+    var entered_through: u32 = 0;
+    var exited_through: u32 = 0;
+    var entering_reflections: u32 = 0;
+    var exiting_reflections: u32 = 0;
+    for (0..1024) |_| {
+        var entering_scattered: Ray = undefined;
+        var entering_attenuation: Color = undefined;
+        try std.testing.expect(glass.scatter(
+            Ray.init(Point3{ 0, 0, -3 }, Vec3{ 0, 0, 1 }),
+            enter_rec,
+            &entering_attenuation,
+            &entering_scattered,
+            rng,
+        ));
+
+        const entering_normal_side = dot(entering_scattered.direction, enter_rec.geometric_normal);
+        if (entering_normal_side < 0) {
+            entered_through += 1;
+        } else {
+            entering_reflections += 1;
+            try std.testing.expect(entering_normal_side > 0.999);
+        }
+
+        var exiting_scattered: Ray = undefined;
+        var exiting_attenuation: Color = undefined;
+        try std.testing.expect(glass.scatter(
+            Ray.init(Point3{ 0, 0, -1 }, Vec3{ 0, 0, 1 }),
+            exit_rec,
+            &exiting_attenuation,
+            &exiting_scattered,
+            rng,
+        ));
+
+        const exiting_normal_side = dot(exiting_scattered.direction, exit_rec.geometric_normal);
+        if (exiting_normal_side < 0) {
+            exited_through += 1;
+            try std.testing.expect(exiting_normal_side < -0.999);
+        } else {
+            exiting_reflections += 1;
+            try std.testing.expect(exiting_normal_side > 0.999);
+        }
+    }
+
+    try std.testing.expect(entered_through > 0);
+    try std.testing.expect(exited_through > 0);
+    try std.testing.expect(entering_reflections > 0);
+    try std.testing.expect(exiting_reflections > 0);
+}
+
+test "dielectric reflection stays on the geometric near side" {
+    const n = Vec3{ 0, 1, 0 };
+    const incoming = unitVector(Vec3{ 0.25, -1, 0 });
+
+    var prng = std.Random.DefaultPrng.init(23);
+    const rng = prng.random();
+
+    var reflection_count: u32 = 0;
+    for (0..256) |_| {
+        const bent = bendRay(incoming, n, 1.0 / 1.5, rng);
+        if (!bent.transmitted) {
+            reflection_count += 1;
+            try std.testing.expect(dot(bent.direction, n) > 0.0);
+            try std.testing.expect(dot(bent.direction, incoming) < 0.0);
+        }
+    }
+    try std.testing.expect(reflection_count > 0);
+}
+
+test "dielectric exiting ray at grazing incidence has total internal reflection" {
+    const n = Vec3{ 0, -1, 0 };
+    const incoming = unitVector(Vec3{ 0.9, 0.435, 0 });
+
+    var prng = std.Random.DefaultPrng.init(29);
+    const rng = prng.random();
+
+    for (0..128) |_| {
+        const bent = bendRay(incoming, n, 1.5, rng);
+        try std.testing.expect(!bent.transmitted);
+        try std.testing.expect(dot(bent.direction, n) > 0.0);
+
+        const cos_refl = dot(unitVector(bent.direction), n);
+        try std.testing.expect(cos_refl > 0.0);
+    }
+}
+
+test "scatter maps entering and exiting dielectric ratios reciprocally" {
+    for ([_]f64{ 1.0, 1.5, 2.4 }) |ior| {
+        const entering = dielectricIorRatio(ior, true);
+        const exiting = dielectricIorRatio(ior, false);
+
+        try std.testing.expectApproxEqAbs(1.0 / ior, entering, 1e-12);
+        try std.testing.expectApproxEqAbs(ior, exiting, 1e-12);
+        try std.testing.expectApproxEqAbs(entering * exiting, 1.0, 1e-12);
+
+        const incident = unitVector(Vec3{ 0.35, -1, 0 });
+        const n = Vec3{ 0, 1, 0 };
+        const transmitted = refract(incident, n, entering);
+
+        try std.testing.expect(transmitted[1] < 0.0);
+        const recovered = refract(transmitted, n, exiting);
+        try std.testing.expectApproxEqAbs(recovered[0], incident[0], 1e-12);
+        try std.testing.expectApproxEqAbs(recovered[1], incident[1], 1e-12);
+
+        var prng = std.Random.DefaultPrng.init(@as(u64, @intFromFloat(ior * 1000)));
+        const rng = prng.random();
+
+        // Keep the shading side deliberately contradictory. Only the
+        // geometric side may choose entering versus exiting IOR mapping.
+        const enter_rec = HitRecord{
+            .point = Point3{ 0, 0, -1 },
+            .normal = Vec3{ 0, 1, 0 },
+            .geometric_normal = Vec3{ 0, 0, -1 },
+            .material = Material.dielectric(ior),
+            .t = 1.0,
+            .front_face = false,
+            .geometric_front_face = true,
+        };
+        var entering_scattered: Ray = undefined;
+        var entering_attenuation: Color = undefined;
+        try std.testing.expect(Material.dielectric(ior).scatter(
+            Ray.init(Point3{ 0, 0, -3 }, Vec3{ 0, 0, 1 }),
+            enter_rec,
+            &entering_attenuation,
+            &entering_scattered,
+            rng,
+        ));
+
+        const exit_rec = HitRecord{
+            .point = Point3{ 0, 0, 1 },
+            .normal = Vec3{ 0, 1, 0 },
+            .geometric_normal = Vec3{ 0, 0, -1 },
+            .material = Material.dielectric(ior),
+            .t = 1.0,
+            .front_face = true,
+            .geometric_front_face = false,
+        };
+        var exiting_scattered: Ray = undefined;
+        var exiting_attenuation: Color = undefined;
+        try std.testing.expect(Material.dielectric(ior).scatter(
+            Ray.init(Point3{ 0, 0, -1 }, Vec3{ 0, 0, 1 }),
+            exit_rec,
+            &exiting_attenuation,
+            &exiting_scattered,
+            rng,
+        ));
+
+        // Transmission is on the geometric far side; reflection is on the near
+        // side. The assertions cover whichever outcome this seeded Fresnel draw
+        // produces, while the ratio helper assertions cover both mappings.
+        if (dot(entering_scattered.direction, enter_rec.geometric_normal) < 0) {
+            try std.testing.expect(entering_scattered.direction[2] > 0);
+        } else {
+            try std.testing.expect(dot(entering_scattered.direction, enter_rec.geometric_normal) > 0);
+        }
+        if (dot(exiting_scattered.direction, exit_rec.geometric_normal) < 0) {
+            try std.testing.expect(exiting_scattered.direction[2] > 0);
+        } else {
+            try std.testing.expect(dot(exiting_scattered.direction, exit_rec.geometric_normal) > 0);
+        }
+    }
+}
+
+test "wider and dimmer studio panel specs preserve total emitted power" {
+    const reach = 6.0;
+    const center = Point3{ 0, 3, 0 };
+    const model_box = AABB.init(
+        Interval{ .min = -3.0, .max = 3.0 },
+        Interval{ .min = 0.0, .max = 6.0 },
+        Interval{ .min = -3.0, .max = 3.0 },
+    );
+    const base_options = StudioOptions{};
+    const wide_options = StudioOptions{
+        .panel_scale = 1.10,
+        .emission = Color{ 6.5, 6.25, 6.0 },
+    };
+
+    const base = makeStudioPanelSpec(model_box, center, reach, base_options);
+    const wide = makeStudioPanelSpec(model_box, center, reach, wide_options);
+
+    try std.testing.expectApproxEqAbs(wide.area(), 4.0 * base.area(), 1e-12);
+    inline for (0..3) |channel| {
+        try std.testing.expectApproxEqAbs(wide.radiance[channel], base.radiance[channel] / 4.0, 1e-12);
+    }
+
+    const base_light = base.light();
+    const wide_light = wide.light();
+    try std.testing.expectApproxEqAbs(wide_light.area(), 4.0 * base_light.area(), 1e-12);
+    inline for (0..3) |channel| {
+        try std.testing.expectApproxEqAbs(wide_light.emission[channel], base_light.emission[channel] / 4.0, 1e-12);
+    }
+    try std.testing.expectApproxEqAbs(wide_light.power, base_light.power, 1e-12);
+    try std.testing.expectEqual(base_light.intensity, wide_light.intensity);
+
+    const base_material = base.material();
+    const wide_material = wide.material();
+    inline for (0..3) |channel| {
+        try std.testing.expectApproxEqAbs(base_material.emission[channel], base.radiance[channel], 1e-12);
+        try std.testing.expectApproxEqAbs(wide_material.emission[channel], wide.radiance[channel], 1e-12);
+    }
+
+    try std.testing.expectApproxEqAbs(wide_light.position[0], base_light.position[0], 1e-12);
+    try std.testing.expectApproxEqAbs(wide_light.position[1], base_light.position[1], 1e-12);
+    try std.testing.expectApproxEqAbs(wide_light.position[2], base_light.position[2], 1e-12);
 }
 
 test "an area light is sampled from its front face and through nothing solid" {
