@@ -1,7 +1,8 @@
 .PHONY: help build build-debug build-release build-preview \
         run run-debug run-release run-both preview scenes \
         bench bench-debug bench-release bench-both clean test png view \
-        models models-bunny models-verify glass-bunny-smoke
+        models models-bunny models-verify glass-bunny-smoke \
+        test-glass-bunny-preview-preservation
 
 # Default target
 .DEFAULT_GOAL := help
@@ -83,6 +84,7 @@ help:
 	@echo "Utility targets:"
 	@echo "  make clean              - Clean build artifacts and images"
 	@echo "  make test               - Run unit tests"
+	@echo "  make test-glass-bunny-preview-preservation - Verify smoke preview restoration"
 	@echo "  make scenes             - List the available scenes"
 	@echo "  make models             - Fetch the models in models/manifest.tsv (sha256 verified)"
 	@echo "  make models-bunny       - Fetch and verify only the glass-bunny model"
@@ -251,6 +253,11 @@ clean:
 test:
 	zig build test
 
+# Exercise glass-bunny-smoke with success and expected-failure paths while
+# checking that an existing image.ppm preview is restored byte-for-byte.
+test-glass-bunny-preview-preservation:
+	./tools/test_glass_bunny_preview_preservation.sh
+
 # Fetch the models listed in models/manifest.tsv that are not already present,
 # and verify each against its sha256 before putting it in place. Models large
 # enough to be worth fetching are too large to commit, and the Stanford-derived
@@ -322,21 +329,30 @@ models-bunny:
 glass-bunny-smoke: models-bunny
 	@set -e; \
 	echo "Building deterministic glass-bunny smoke ($(GLASS_BUNNY_WIDTH)px, $(GLASS_BUNNY_SAMPLES) spp)..."; \
-	backup=$$(mktemp); had_preview=0; probe_log=; \
-	if [ -f image.ppm ]; then mv image.ppm $$backup; had_preview=1; fi; \
+	backup=$$(mktemp); had_preview=0; backup_ready=0; probe_log=; \
 	restore_preview() { \
 		status=$$?; \
 		trap - EXIT HUP INT TERM; \
-		rm -f image.ppm; \
-		if [ $$had_preview -eq 1 ]; then mv $$backup image.ppm; fi; \
-		rm -f $$backup; \
-		if [ -n "$$probe_log" ]; then rm -f $$probe_log; fi; \
+		if [ -n "$$probe_log" ]; then rm -f "$$probe_log"; fi; \
+		if [ $$had_preview -eq 1 ] && [ $$backup_ready -eq 1 ]; then \
+			restore_tmp="$$backup.restore"; rm -f "$$restore_tmp"; \
+			if cp "$$backup" "$$restore_tmp" && mv -f "$$restore_tmp" image.ppm; then :; else \
+				echo "Error: failed to restore image.ppm preview" >&2; status=1; \
+			fi; \
+		elif [ $$had_preview -eq 0 ]; then \
+			rm -f image.ppm; \
+		fi; \
+		rm -f "$$backup" "$$backup.restore"; \
 		exit $$status; \
 	}; \
 	trap restore_preview EXIT; \
 	trap 'exit 129' HUP; \
 	trap 'exit 130' INT; \
 	trap 'exit 143' TERM; \
+	if [ -f image.ppm ]; then \
+		had_preview=1; \
+		if cp image.ppm "$$backup"; then backup_ready=1; else exit 1; fi; \
+	fi; \
 	zig build -Doptimize=ReleaseFast -Dmultithreading=false -Dwidth=$(GLASS_BUNNY_WIDTH) -Dsamples=$(GLASS_BUNNY_SAMPLES) -Dio=threaded; \
 	rm -f glass-bunny-smoke.ppm glass-bunny-smoke.png; \
 	./zig-out/bin/zaytracer --scene=glass-bunny; \
