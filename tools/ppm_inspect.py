@@ -95,7 +95,13 @@ def main() -> int:
     ap.add_argument("--count-red", action="store_true", help="report the share of reddish pixels")
     args = ap.parse_args()
 
-    img = Image.open(args.image).convert("RGB")
+    if args.zoom <= 0:
+        ap.error("--zoom must be positive")
+
+    try:
+        img = Image.open(args.image).convert("RGB")
+    except (OSError, ValueError) as exc:
+        ap.error(f"could not open image {args.image}: {exc}")
     print(f"{args.image}: {img.size[0]}x{img.size[1]}")
 
     if args.stats_grid:
@@ -127,11 +133,18 @@ def main() -> int:
 
     region = img
     if args.crop:
-        box = tuple(int(v) for v in args.crop.split(","))
+        try:
+            box = tuple(int(v.strip()) for v in args.crop.split(","))
+        except ValueError:
+            ap.error("--crop needs x0,y0,x1,y1 with integer coordinates")
         if len(box) != 4:
             ap.error("--crop needs x0,y0,x1,y1")
+        if box[2] < box[0] or box[3] < box[1]:
+            ap.error("--crop coordinates must form x0 <= x1 and y0 <= y1")
         region = img.crop(box)
         print(f"crop {box} -> {region.size[0]}x{region.size[1]}")
+        if region.size[0] == 0 or region.size[1] == 0:
+            ap.error("--crop selects an empty region")
 
     m = mean_rgb(region)
     print(f"mean rgb: {m[0]:.1f} {m[1]:.1f} {m[2]:.1f}")

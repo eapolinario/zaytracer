@@ -26,6 +26,12 @@ jobs:
     - name: Run tests
       run: nix develop --command make test
 
+    - name: Setup uv
+      uses: astral-sh/setup-uv@v5
+
+    - name: Run render analysis tool tests
+      run: make test-tools
+
     - name: Build and run preview
       run: nix develop --command make preview
 

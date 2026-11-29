@@ -1,6 +1,6 @@
 .PHONY: help build build-debug build-release build-preview \
         run run-debug run-release run-both preview scenes \
-        bench bench-debug bench-release bench-both clean test png view \
+        bench bench-debug bench-release bench-both clean test test-tools png view \
         models models-bunny models-verify glass-bunny-smoke \
         test-glass-bunny-preview-preservation
 
@@ -83,7 +83,8 @@ help:
 	@echo ""
 	@echo "Utility targets:"
 	@echo "  make clean              - Clean build artifacts and images"
-	@echo "  make test               - Run unit tests"
+	@echo "  make test               - Run Zig unit tests"
+	@echo "  make test-tools         - Run render analysis tool tests"
 	@echo "  make test-glass-bunny-preview-preservation - Verify smoke preview restoration"
 	@echo "  make scenes             - List the available scenes"
 	@echo "  make models             - Fetch the models in models/manifest.tsv (sha256 verified)"
@@ -252,6 +253,10 @@ clean:
 # Run tests
 test:
 	zig build test
+
+# Run Python render-analysis tests in an isolated uv script environment
+test-tools:
+	uv run --script tools/test_ppm_inspect.py
 
 # Exercise glass-bunny-smoke with success and expected-failure paths while
 # checking that an existing image.ppm preview is restored byte-for-byte.
