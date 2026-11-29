@@ -3182,11 +3182,41 @@ const SampleSpread = struct {
     }
 };
 
+/// Runtime controls for variance-aware per-pixel antialiasing.
+///
+/// Adaptive sampling is opt-in: fixed rendering never consults this struct.
+const AdaptiveSampling = struct {
+    enabled: bool,
+    minimum: u32,
+    maximum: u32,
+    threshold: f64,
+
+    fn isValid(self: AdaptiveSampling) bool {
+        return self.minimum > 0 and
+            self.maximum >= self.minimum and
+            std.math.isFinite(self.threshold) and
+            self.threshold >= 0;
+    }
+
+    /// Stop once the requested minimum is reached and the relative luminance
+    /// deviation is at or below the threshold, or once the maximum is reached.
+    fn shouldContinue(self: AdaptiveSampling, spread: SampleSpread) bool {
+        if (spread.count < self.minimum) return true;
+        if (spread.count >= self.maximum) return false;
+        return spread.relativeDeviation() > self.threshold;
+    }
+};
+
+const RenderedPixel = struct {
+    color: Color,
+    samples: u32,
+};
+
 /// Render one pixel, in whichever view was asked for.
 ///
-/// Returns the value already multiplied by `samples_per_pixel`, because the
-/// writer divides by it: the per-pixel views have no per-sample value to
-/// average, so they pre-multiply to come out the other side unchanged.
+/// Returns the value already multiplied by the count used for this pixel,
+/// because the writer divides by that count: the per-pixel views have no
+/// per-sample value to average, so they pre-multiply to come out unchanged.
 fn renderPixel(
     ctx: RenderContext,
     camera: Camera,
@@ -3195,38 +3225,73 @@ fn renderPixel(
     samples_per_pixel: u32,
     rng: std.Random,
     view: DebugView,
-) Color {
-    const samples: f64 = @floatFromInt(samples_per_pixel);
+    adaptive: AdaptiveSampling,
+) RenderedPixel {
+    if (!adaptive.enabled) {
+        const samples: f64 = @floatFromInt(samples_per_pixel);
 
-    if (view.isPerPixel()) {
-        var spread = SampleSpread{};
-        var sample: u32 = 0;
-        while (sample < samples_per_pixel) : (sample += 1) {
-            spread.add(rayColor(ctx, camera.getRay(x, y, rng), rng));
+        if (view.isPerPixel()) {
+            var spread = SampleSpread{};
+            var sample: u32 = 0;
+            while (sample < samples_per_pixel) : (sample += 1) {
+                spread.add(rayColor(ctx, camera.getRay(x, y, rng), rng));
+            }
+
+            const value = switch (view) {
+                // Anything above 1.0 means the samples disagree by more than their
+                // own average, which is already hopeless; 2.0 keeps some headroom.
+                .variance => heatColor(spread.relativeDeviation() / 2.0),
+                // Scaled against the sample count: red means a single sample is
+                // supplying most of the pixel.
+                .firefly => heatColor(spread.peakRatio() / samples),
+                else => unreachable,
+            };
+            return .{ .color = mul(value, samples), .samples = samples_per_pixel };
         }
 
+        var accumulated = Color{ 0, 0, 0 };
+        var sample: u32 = 0;
+        while (sample < samples_per_pixel) : (sample += 1) {
+            const ray = camera.getRay(x, y, rng);
+            accumulated = add(accumulated, switch (view) {
+                .off => rayColor(ctx, ray, rng),
+                else => debugColor(ctx, ray, rng, view),
+            });
+        }
+        return .{ .color = accumulated, .samples = samples_per_pixel };
+    }
+
+    var spread = SampleSpread{};
+    var accumulated = Color{ 0, 0, 0 };
+    var count: u32 = 0;
+    while (count < adaptive.maximum) : (count += 1) {
+        const ray = camera.getRay(x, y, rng);
+        const sample_color = if (view.isPerPixel())
+            rayColor(ctx, ray, rng)
+        else switch (view) {
+            .off => rayColor(ctx, ray, rng),
+            else => debugColor(ctx, ray, rng, view),
+        };
+
+        spread.add(sample_color);
+        if (!view.isPerPixel()) {
+            accumulated = add(accumulated, sample_color);
+        }
+
+        if (!adaptive.shouldContinue(spread)) break;
+    }
+
+    if (view.isPerPixel()) {
+        const samples: f64 = @floatFromInt(spread.count);
         const value = switch (view) {
-            // Anything above 1.0 means the samples disagree by more than their
-            // own average, which is already hopeless; 2.0 keeps some headroom.
             .variance => heatColor(spread.relativeDeviation() / 2.0),
-            // Scaled against the sample count: red means a single sample is
-            // supplying most of the pixel.
             .firefly => heatColor(spread.peakRatio() / samples),
             else => unreachable,
         };
-        return mul(value, samples);
+        return .{ .color = mul(value, spread.count), .samples = spread.count };
     }
 
-    var accumulated = Color{ 0, 0, 0 };
-    var sample: u32 = 0;
-    while (sample < samples_per_pixel) : (sample += 1) {
-        const ray = camera.getRay(x, y, rng);
-        accumulated = add(accumulated, switch (view) {
-            .off => rayColor(ctx, ray, rng),
-            else => debugColor(ctx, ray, rng, view),
-        });
-    }
-    return accumulated;
+    return .{ .color = accumulated, .samples = spread.count };
 }
 
 /// Follow a few paths through one pixel and print each surface they touched.
@@ -4039,6 +4104,7 @@ const CliArgs = struct {
     debug_view: DebugView = .off,
     /// Pixel to follow paths through instead of rendering, from `--probe=x,y`.
     probe: ?[2]u32 = null,
+    adaptive: AdaptiveSampling,
 };
 
 /// Returns null when the program has already said everything it was asked to
@@ -4051,6 +4117,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
     var scene_name: []const u8 = default_scene_name;
     var debug_view: DebugView = .off;
     var probe: ?[2]u32 = null;
+    var adaptive_enabled = false;
+    var adaptive_minimum: u32 = @min(build_options.samples_per_pixel, @as(u32, 4));
+    var adaptive_maximum: u32 = build_options.samples_per_pixel;
+    var adaptive_threshold: f64 = 0.05;
 
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -4084,6 +4154,50 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
                 printDebugViews();
                 return error.UnknownDebugView;
             };
+        } else if (std.mem.eql(u8, arg, "--adaptive")) {
+            adaptive_enabled = true;
+        } else if (std.mem.startsWith(u8, arg, "--adaptive-min=")) {
+            adaptive_minimum = std.fmt.parseInt(u32, arg["--adaptive-min=".len..], 10) catch {
+                std.debug.print("Error: --adaptive-min must be an integer\n", .{});
+                return error.InvalidAdaptive;
+            };
+        } else if (std.mem.eql(u8, arg, "--adaptive-min")) {
+            const value = it.next() orelse {
+                std.debug.print("Error: --adaptive-min needs a sample count\n", .{});
+                return error.MissingAdaptiveMinimum;
+            };
+            adaptive_minimum = std.fmt.parseInt(u32, value, 10) catch {
+                std.debug.print("Error: --adaptive-min must be an integer\n", .{});
+                return error.InvalidAdaptive;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--adaptive-max=")) {
+            adaptive_maximum = std.fmt.parseInt(u32, arg["--adaptive-max=".len..], 10) catch {
+                std.debug.print("Error: --adaptive-max must be an integer\n", .{});
+                return error.InvalidAdaptive;
+            };
+        } else if (std.mem.eql(u8, arg, "--adaptive-max")) {
+            const value = it.next() orelse {
+                std.debug.print("Error: --adaptive-max needs a sample count\n", .{});
+                return error.MissingAdaptiveMaximum;
+            };
+            adaptive_maximum = std.fmt.parseInt(u32, value, 10) catch {
+                std.debug.print("Error: --adaptive-max must be an integer\n", .{});
+                return error.InvalidAdaptive;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--adaptive-threshold=")) {
+            adaptive_threshold = std.fmt.parseFloat(f64, arg["--adaptive-threshold=".len..]) catch {
+                std.debug.print("Error: --adaptive-threshold must be a number\n", .{});
+                return error.InvalidAdaptive;
+            };
+        } else if (std.mem.eql(u8, arg, "--adaptive-threshold")) {
+            const value = it.next() orelse {
+                std.debug.print("Error: --adaptive-threshold needs a threshold\n", .{});
+                return error.MissingAdaptiveThreshold;
+            };
+            adaptive_threshold = std.fmt.parseFloat(f64, value) catch {
+                std.debug.print("Error: --adaptive-threshold must be a number\n", .{});
+                return error.InvalidAdaptive;
+            };
         } else if (std.mem.startsWith(u8, arg, "--probe=")) {
             const value = arg["--probe=".len..];
             const comma = std.mem.indexOfScalar(u8, value, ',') orelse {
@@ -4115,7 +4229,18 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
         return error.UnknownScene;
     };
 
-    return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe };
+    const adaptive = AdaptiveSampling{
+        .enabled = adaptive_enabled,
+        .minimum = adaptive_minimum,
+        .maximum = adaptive_maximum,
+        .threshold = adaptive_threshold,
+    };
+    if (adaptive.enabled and !adaptive.isValid()) {
+        std.debug.print("Error: adaptive bounds require 1 <= --adaptive-min <= --adaptive-max, and --adaptive-threshold must be finite and >= 0\n", .{});
+        return error.InvalidAdaptive;
+    }
+
+    return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe, .adaptive = adaptive };
 }
 
 fn printUsage() void {
@@ -4130,9 +4255,17 @@ fn printUsage() void {
         \\  --debug=<view>       Render a diagnostic view instead of the image
         \\  --list-debug-views   List the available diagnostic views and exit
         \\  --probe=<x>,<y>      Print the paths through one pixel and exit
+        \\  --adaptive           Enable variance-aware per-pixel sampling
+        \\  --adaptive-min=<n>   Minimum adaptive samples per pixel (default: min(4, -Dsamples))
+        \\  --adaptive-max=<n>   Maximum adaptive samples per pixel (default: -Dsamples)
+        \\  --adaptive-threshold=<x>
+        \\                       Relative luminance deviation to converge (default: 0.05)
         \\  -h, --help           Show this help and exit
         \\
-        \\Image size, sample count, multithreading and the std.Io backend are
+        \\Adaptive sampling is off by default. Its parameters do not alter fixed
+        \\-Dsamples rendering unless --adaptive is present.
+        \\
+        \\Image size, fixed sample count, multithreading and the std.Io backend are
         \\build options; see the README for -Dwidth, -Dsamples, -Dmultithreading
         \\and -Dio.
         \\
@@ -4167,13 +4300,15 @@ fn printScenes() void {
 // Color Utilities
 // ============================================================================
 
-fn writeColor(file: std.Io.File, io: std.Io, color: Color, samples_per_pixel: u32, gamma: bool) !void {
-    var r = color[0];
-    var g = color[1];
-    var b = color[2];
+fn writeColor(file: std.Io.File, io: std.Io, rendered: RenderedPixel, gamma: bool) !void {
+    var r = rendered.color[0];
+    var g = rendered.color[1];
+    var b = rendered.color[2];
 
-    // Divide the color by the number of samples
-    const scale = 1.0 / @as(f64, @floatFromInt(samples_per_pixel));
+    // Divide the color by the number of samples used for this pixel.
+    // Fixed renders use the same count as before; adaptive pixels use their
+    // measured count, including the minimum or maximum bound.
+    const scale = 1.0 / @as(f64, @floatFromInt(rendered.samples));
     r *= scale;
     g *= scale;
     b *= scale;
@@ -4227,13 +4362,13 @@ const TileQueue = struct {
 };
 
 const PixelBuffer = struct {
-    pixels: []Color,
+    pixels: []RenderedPixel,
     width: u32,
     height: u32,
 
     pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) !PixelBuffer {
-        const pixels = try allocator.alloc(Color, width * height);
-        @memset(pixels, Color{ 0, 0, 0 });
+        const pixels = try allocator.alloc(RenderedPixel, width * height);
+        @memset(pixels, RenderedPixel{ .color = Color{ 0, 0, 0 }, .samples = 1 });
         return PixelBuffer{
             .pixels = pixels,
             .width = width,
@@ -4245,11 +4380,11 @@ const PixelBuffer = struct {
         allocator.free(self.pixels);
     }
 
-    pub fn set(self: *PixelBuffer, x: u32, y: u32, color: Color) void {
-        self.pixels[y * self.width + x] = color;
+    pub fn set(self: *PixelBuffer, x: u32, y: u32, rendered: RenderedPixel) void {
+        self.pixels[y * self.width + x] = rendered;
     }
 
-    pub fn get(self: PixelBuffer, x: u32, y: u32) Color {
+    pub fn get(self: PixelBuffer, x: u32, y: u32) RenderedPixel {
         return self.pixels[y * self.width + x];
     }
 };
@@ -4296,6 +4431,7 @@ const WorkerContext = struct {
     thread_id: u32,
     progress: *Progress,
     debug_view: DebugView = .off,
+    adaptive: AdaptiveSampling,
 };
 
 fn generateTiles(allocator: std.mem.Allocator, width: u32, height: u32, tile_size: u32) ![]Tile {
@@ -4339,6 +4475,7 @@ fn workerThread(ctx: *WorkerContext) void {
                     ctx.samples_per_pixel,
                     rng,
                     ctx.debug_view,
+                    ctx.adaptive,
                 );
 
                 // Write to shared buffer (no race condition - each thread writes different tiles)
@@ -4452,6 +4589,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     const samples_per_pixel: u32 = build_options.samples_per_pixel; // Configurable via -Dsamples=N
 
+    if (args.adaptive.enabled) {
+        std.debug.print(
+            "Adaptive sampling: {d}..{d} samples/pixel, threshold {d:.4}\n",
+            .{ args.adaptive.minimum, args.adaptive.maximum, args.adaptive.threshold },
+        );
+    }
+
     if (args.probe) |p| {
         // A probe answers a question about a handful of paths, so it prints and
         // stops rather than leaving a half-written image behind.
@@ -4509,6 +4653,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .thread_id = @intCast(i),
                 .progress = &progress,
                 .debug_view = args.debug_view,
+                .adaptive = args.adaptive,
             };
 
             threads[i] = try std.Thread.spawn(.{}, workerThread, .{&contexts[i]});
@@ -4528,7 +4673,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var x: u32 = 0;
             while (x < camera.image_width) : (x += 1) {
                 const color = pixel_buffer.get(x, y);
-                try writeColor(file, io, color, samples_per_pixel, args.debug_view.wantsGamma());
+                try writeColor(file, io, color, args.debug_view.wantsGamma());
             }
         }
     } else {
@@ -4546,8 +4691,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             var i: u32 = 0;
             while (i < camera.image_width) : (i += 1) {
-                const pixel_color = renderPixel(render_ctx, camera, i, j, samples_per_pixel, rng, args.debug_view);
-                try writeColor(file, io, pixel_color, samples_per_pixel, args.debug_view.wantsGamma());
+                const pixel_color = renderPixel(render_ctx, camera, i, j, samples_per_pixel, rng, args.debug_view, args.adaptive);
+                try writeColor(file, io, pixel_color, args.debug_view.wantsGamma());
             }
         }
     }
@@ -4924,6 +5069,70 @@ test "glass takes its side from the surface, not from an interpolated normal" {
 test "heatColor saturates at the red endpoint" {
     try std.testing.expectEqual(Color{ 0, 0, 0 }, heatColor(0.0));
     try std.testing.expectEqual(Color{ 1, 0, 0 }, heatColor(1.0));
+}
+
+test "adaptive sampling respects minimum maximum and threshold" {
+    const config = AdaptiveSampling{
+        .enabled = true,
+        .minimum = 2,
+        .maximum = 5,
+        .threshold = 0.01,
+    };
+    try std.testing.expect(config.isValid());
+
+    var variable = SampleSpread{};
+    try std.testing.expect(config.shouldContinue(variable));
+    variable.add(Color{ 1, 1, 1 });
+    try std.testing.expect(config.shouldContinue(variable));
+    variable.add(Color{ 0, 0, 0 });
+    try std.testing.expect(config.shouldContinue(variable));
+
+    while (variable.count < config.maximum) variable.add(Color{ 0.5, 0.5, 0.5 });
+    try std.testing.expect(!config.shouldContinue(variable));
+
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 0,
+        .maximum = 5,
+        .threshold = 0.01,
+    }).isValid());
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 6,
+        .maximum = 5,
+        .threshold = 0.01,
+    }).isValid());
+}
+
+test "adaptive sampling converges quickly for zero-radiance pixels" {
+    const config = AdaptiveSampling{
+        .enabled = true,
+        .minimum = 4,
+        .maximum = 64,
+        .threshold = 0.05,
+    };
+    var spread = SampleSpread{};
+
+    while (spread.count < config.minimum) spread.add(Color{ 0, 0, 0 });
+
+    try std.testing.expectEqual(@as(f64, 0), spread.relativeDeviation());
+    try std.testing.expect(!config.shouldContinue(spread));
+}
+
+test "adaptive sampling converges at minimum for unusually bright zero-variance pixels" {
+    const config = AdaptiveSampling{
+        .enabled = true,
+        .minimum = 4,
+        .maximum = 64,
+        .threshold = 0.05,
+    };
+    var spread = SampleSpread{};
+
+    while (spread.count < config.minimum) spread.add(Color{ 1_000_000, 500_000, 250_000 });
+
+    try std.testing.expect(spread.mean() > 0);
+    try std.testing.expect(spread.relativeDeviation() < 1e-12);
+    try std.testing.expect(!config.shouldContinue(spread));
 }
 
 test "bendRay reports transmission that matches the side it sent the ray to" {
