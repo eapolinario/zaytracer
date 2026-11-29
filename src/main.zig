@@ -3228,6 +3228,14 @@ const RenderedPixel = struct {
     samples: u32,
 };
 
+/// Convert accumulated pixel radiance to the average represented by its
+/// sample count. Fixed and adaptive pixels intentionally use the same scale;
+/// adaptive pixels carry the count of the samples that actually were traced.
+fn averageRenderedPixel(rendered: RenderedPixel) Color {
+    if (rendered.samples == 0) return Color{ 0, 0, 0 };
+    return div(rendered.color, @as(f64, @floatFromInt(rendered.samples)));
+}
+
 /// Render one pixel, in whichever view was asked for.
 ///
 /// Returns the value already multiplied by the count used for this pixel,
@@ -4327,17 +4335,10 @@ fn printScenes() void {
 // ============================================================================
 
 fn writeColor(file: std.Io.File, io: std.Io, rendered: RenderedPixel, gamma: bool) !void {
-    var r = rendered.color[0];
-    var g = rendered.color[1];
-    var b = rendered.color[2];
-
-    // Divide the color by the number of samples used for this pixel.
-    // Fixed renders use the same count as before; adaptive pixels use their
-    // measured count, including the minimum or maximum bound.
-    const scale = 1.0 / @as(f64, @floatFromInt(rendered.samples));
-    r *= scale;
-    g *= scale;
-    b *= scale;
+    const averaged = averageRenderedPixel(rendered);
+    var r = averaged[0];
+    var g = averaged[1];
+    var b = averaged[2];
 
     // Apply gamma correction (gamma=2.0, so sqrt)
     if (gamma) {
@@ -5205,6 +5206,23 @@ test "adaptive bounds enforce the fixed sample budget" {
     }).isValid(20));
 }
 
+test "averageRenderedPixel divides accumulated RGB by sample count" {
+    const averaged = averageRenderedPixel(.{ .color = Color{ 12, 6, 3 }, .samples = 3 });
+
+    try std.testing.expectApproxEqAbs(@as(f64, 4), averaged[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2), averaged[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), averaged[2], 1e-12);
+
+    const fixed = averageRenderedPixel(.{ .color = Color{ 21, 14, 7 }, .samples = 7 });
+    const adaptive = averageRenderedPixel(.{ .color = Color{ 12, 6, 3 }, .samples = 3 });
+    try std.testing.expectApproxEqAbs(@as(f64, 3), fixed[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2), fixed[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), fixed[2], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 4), adaptive[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2), adaptive[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), adaptive[2], 1e-12);
+}
+
 test "fixed and adaptive RenderedPixel preserve their sample counts" {
     const primitives: []Primitive = &.{};
     const world = try BVH.init(std.testing.allocator, primitives);
@@ -5235,6 +5253,8 @@ test "fixed and adaptive RenderedPixel preserve their sample counts" {
         AdaptiveSampling{ .enabled = false, .minimum = 1, .maximum = 7, .threshold = 0.05 },
     );
     try std.testing.expectEqual(@as(u32, 7), fixed.samples);
+    const fixed_average = averageRenderedPixel(fixed);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), fixed_average[0], 1e-12);
 
     const adaptive = renderPixel(
         ctx,
@@ -5247,6 +5267,8 @@ test "fixed and adaptive RenderedPixel preserve their sample counts" {
         AdaptiveSampling{ .enabled = true, .minimum = 3, .maximum = 7, .threshold = 0.05 },
     );
     try std.testing.expectEqual(@as(u32, 3), adaptive.samples);
+    const adaptive_average = averageRenderedPixel(adaptive);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), adaptive_average[0], 1e-12);
 }
 
 test "adaptive sampling converges quickly for zero-radiance pixels" {
