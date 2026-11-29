@@ -3098,7 +3098,10 @@ const Trace = struct {
     }
 };
 
-/// What one camera path did, recorded while the ordinary renderer traces it.
+/// What one camera branch tree did, recorded while the ordinary renderer traces it.
+/// With dielectric splitting, counters and trace entries aggregate every
+/// reflected/transmitted branch belonging to the camera sample; they do not
+/// describe one independent path.
 ///
 /// The debug views run the real `rayColorInner` with one of these attached
 /// rather than a simplified copy of it. A second implementation would answer
@@ -3487,7 +3490,7 @@ fn probePixel(
     rng: std.Random,
 ) void {
     const verbose_samples = 12;
-    std.debug.print("\nProbing pixel ({d}, {d}) with {d} samples\n", .{ x, y, samples });
+    std.debug.print("\nAGGREGATE BRANCH-TREE PROBE: pixel ({d}, {d}) with {d} samples (dielectric branches are summed)\n", .{ x, y, samples });
 
     var spread = SampleSpread{};
     var flipped_samples: u32 = 0;
@@ -3561,8 +3564,9 @@ fn probePixel(
         }
     }
 
+    std.debug.print("\n  aggregate branch-tree totals:\n", .{});
     std.debug.print(
-        "\n  mean L={d:.4}  max L={d:.4}  peak/mean={d:.1}x  relative deviation={d:.2}\n",
+        "  mean L={d:.4}  max L={d:.4}  peak/mean={d:.1}x  relative deviation={d:.2}\n",
         .{ spread.mean(), spread.max, spread.peakRatio(), spread.relativeDeviation() },
     );
     std.debug.print("  samples more than 10x the running mean: {d}/{d}\n", .{ outliers, samples });
@@ -5909,6 +5913,61 @@ test "roulette never kills a path that has lost no energy" {
         try std.testing.expect(stats.exhausted);
         try std.testing.expectEqual(@as(u32, 20), stats.bounces);
     }
+}
+
+test "nested dielectric Russian roulette conserves aggregate branch weight" {
+    const allocator = std.testing.allocator;
+
+    // Two concentric dielectric shells force nested Fresnel lobes on the
+    // same camera ray.  A single direct route crosses the outer/inner surfaces
+    // several times, and reflected lobes create still deeper branch trees.
+    // With a solid white background and no diffuse/emissive contribution, the
+    // aggregate of all branches must remain one unit of radiance in the mean;
+    // losing an outer or inner Fresnel weight, or compensation by the wrong
+    // survival probability, shifts that mean materially.
+    var scene = SceneData.init(allocator, CameraSpec{
+        .lookfrom = Point3{ 0, 0, -4 },
+        .lookat = Point3{ 0, 0, 0 },
+        .vfov = 40.0,
+    });
+    defer scene.deinit();
+
+    try scene.addSphere(Sphere.init(Point3{ 0, 0, 0 }, 2.0, Material.dielectric(1.5)));
+    try scene.addSphere(Sphere.init(Point3{ 0, 0, 0 }, 1.0, Material.dielectric(2.4)));
+
+    const world = try BVH.init(allocator, scene.primitives.items);
+    defer world.deinit();
+
+    const ctx = RenderContext{
+        .world = world,
+        .background = .{ .solid = Color{ 1, 1, 1 } },
+        .max_depth = 12,
+    };
+
+    var prng = std.Random.DefaultPrng.init(22);
+    const rng = prng.random();
+    var aggregate: f64 = 0.0;
+    var roulette_kills: u32 = 0;
+    const trials: u32 = 512;
+
+    for (0..trials) |_| {
+        var stats = PathStats{};
+        const radiance = rayColorInner(
+            ctx,
+            Ray.init(Point3{ 0, 0, -4 }, Vec3{ 0, 0, 1 }),
+            ctx.max_depth,
+            rng,
+            true,
+            Color{ 1, 1, 1 },
+            &stats,
+        );
+        aggregate += radiance[0];
+        if (stats.roulette_killed) roulette_kills += 1;
+    }
+
+    const mean = aggregate / @as(f64, @floatFromInt(trials));
+    try std.testing.expect(roulette_kills > 0);
+    try std.testing.expectApproxEqRel(1.0, mean, 0.08);
 }
 
 test "roulette still ends a path once the path has gone dim" {

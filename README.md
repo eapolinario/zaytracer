@@ -345,11 +345,16 @@ looks like the wrong material is often the right one, shaded oddly.
 Debug views are written without gamma, because they are measurements rather
 than pictures.
 
-`--probe=<x>,<y>` stops before rendering and prints the paths through a single
-pixel: every surface each one touched, whether glass transmitted or reflected,
-how the shading normal compared with the geometric normal, and how the path
-ended. Paths far brighter than the pixel's running mean are flagged and printed
-however late they occur, since finding a firefly is usually the point.
+`--probe=<x>,<y>` stops before rendering and prints aggregate branch-tree
+samples through a single pixel: every surface the branches touched, whether
+glass transmitted or reflected, how the shading normal compared with the
+geometric normal, and how the branches ended. Once dielectric lobes are split,
+one camera sample is the sum of a tree of Fresnel branches, not one single
+path. In probe output, `bounces`, Russian roulette/depth totals, and the
+concatenated trace entries describe all of that sample's branches; they are not
+one branch, one path, or separate samples. Paths far brighter than the pixel's
+running mean are flagged and printed however late they occur, since finding a
+firefly is usually the point.
 
 ```sh
 zig build run -Doptimize=ReleaseFast -Dwidth=600 -Dsamples=512 -- \
@@ -357,10 +362,12 @@ zig build run -Doptimize=ReleaseFast -Dwidth=600 -Dsamples=512 -- \
 ```
 
 ```
+AGGREGATE BRANCH-TREE PROBE: pixel (320, 165) with 512 samples
 sample 419: L=   25.140  bounces= 10  absorbed   *** FIREFLY ***
-    [ 0] dielectric    t=  0.9883 refracted entering=true  n.ng= 0.993
+    [ 0] dielectric    t=  0.9883 refracted entering=true  n.ng= 0.993 F=0.960
     [ 1] dielectric    t=  1.4053 reflected entering=false n.ng= 1.000
     ...
+  aggregate branch-tree totals:
 mean L=0.3263  max L=25.1404  peak/mean=77.0x  relative deviation=5.88
   samples more than 10x the running mean: 3/512
   ended by roulette: 97/512 (0 of them returning pure black)
@@ -375,7 +382,10 @@ Dielectric rays always use the geometric normal for Fresnel and refraction;
 lower value means they disagree. The `entering` field uses the triangle's
 geometric side, and `NORMAL FLIP` separately flags when the shading side differed.
 The sample count comes from `-Dsamples`; full traces stop after the first twelve
-so the output stays readable.
+so the output stays readable. `F` on a dielectric trace entry is that lobe's
+exact Fresnel weight (`R` or `1-R`, or `1.0` for total internal reflection); it
+is retained in the output so the printed branch tree can be checked against the
+aggregate radiance.
 
 The termination tallies are worth reading closely. A path ended by roulette
 brings back only what the surface it died on contributed locally, and a
@@ -409,8 +419,15 @@ relative deviation of 5.88 needs on the order of 14,000 samples.
 So glass has several unbiased variance-reduction levers:
 
 1. **Split dielectric Fresnel lobes.** At a glass boundary the renderer now
-   evaluates both the reflected and transmitted directions and weights them by
-   exact unpolarized Fresnel energy coefficients (`R` and `1-R`).  It therefore
+   returns an aggregate branch-tree sample: each of the reflected and transmitted
+   lobes is traced recursively and their weighted radiances are summed.  Probe
+   `bounces`, roulette and depth counters therefore accumulate across branches,
+   and the trace entries are concatenated branch records rather than a single
+   path.  Russian roulette is applied within each branch and compensated, so it
+   must not lose or double-apply the aggregate Fresnel weight.  The
+   implementation evaluates both the reflected and transmitted directions and
+   weights them by exact unpolarized Fresnel energy coefficients (`R` and
+   `1-R`).  It therefore
    does not draw a random reflection/transmission branch whose rare outcome
    creates the strongest speckle.  It is not MIS: it is deterministic mixture
    sampling of two delta directions, with a weight on each branch.  Total
