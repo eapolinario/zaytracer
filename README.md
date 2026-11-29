@@ -92,8 +92,21 @@ Anything larger is fetched rather than committed:
 
 ```bash
 make models          # fetch what is missing, verifying each sha256
+make models-bunny    # fetch and verify only the small glass-bunny model
 make models-verify   # re-check what is already there
 ```
+
+For local or CI-style glass-bunny smoke coverage, use:
+
+```bash
+make glass-bunny-smoke
+```
+
+That command uses ReleaseFast, `-Dmultithreading=false`, a 320x180 image, and
+16 samples per pixel. It writes `glass-bunny-smoke.ppm`/`.png`, prints a 4x3
+grid of mean/noise metrics through `tools/ppm_inspect.py`, and probes a
+representative center pixel to verify that none of its pure roulette terminations
+returned black.
 
 `models/manifest.tsv` lists a filename, a URL and the sha256 of the file's
 bytes. Downloads land in a `.part` file and are only moved into place once the
