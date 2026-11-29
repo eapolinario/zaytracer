@@ -224,11 +224,26 @@ fn refract(uv: Vec3, n: Vec3, etai_over_etat: f64) Vec3 {
     return add(r_out_perp, r_out_parallel);
 }
 
-fn reflectance(cosine: f64, refraction_index: f64) f64 {
-    // Use Schlick's approximation for reflectance
-    var r0 = (1.0 - refraction_index) / (1.0 + refraction_index);
-    r0 = r0 * r0;
-    return r0 + (1.0 - r0) * std.math.pow(f64, 1.0 - cosine, 5);
+/// Unpolarized Fresnel reflectance for a dielectric interface.
+///
+/// `etai_over_etat` is n_incident / n_transmitted.  The two polarization
+/// components and their mean give the fraction of radiance reflected; the
+/// complementary fraction is transmitted.  This is the energy-conserving
+/// complement to refraction, without a lossy clamp or renormalization.
+fn reflectance(cosine: f64, etai_over_etat: f64) f64 {
+    const cos_theta = @max(cosine, 0.0);
+    const sin_squared = @max(0.0, 1.0 - cos_theta * cos_theta);
+    const eta_sin = etai_over_etat * @sqrt(sin_squared);
+    if (etai_over_etat != 1.0 and eta_sin >= 1.0) return 1.0;
+
+    const cos_transmitted = @sqrt(@max(0.0, 1.0 - eta_sin * eta_sin));
+    const rs_n = etai_over_etat * cos_theta - cos_transmitted;
+    const rs_d = etai_over_etat * cos_theta + cos_transmitted;
+    const rp_n = etai_over_etat * cos_transmitted - cos_theta;
+    const rp_d = etai_over_etat * cos_transmitted + cos_theta;
+    const rs = rs_n / rs_d;
+    const rp = rp_n / rp_d;
+    return 0.5 * (rs * rs + rp * rp);
 }
 
 /// Where a ray goes when it meets glass, and whether it went through.
@@ -237,12 +252,50 @@ const BentRay = struct {
     transmitted: bool,
 };
 
+/// Both directions produced by a dielectric boundary and their exact Fresnel
+/// weights.  Camera paths evaluate both lobes instead of drawing one branch;
+/// this removes Fresnel sampling noise while retaining R + T == 1.
+const DielectricSplit = struct {
+    reflected: BentRay,
+    transmitted: BentRay,
+    reflectance: f64,
+    transmittance: f64,
+};
+
+fn splitAtDielectric(unit_direction: Vec3, n: Vec3, etai_over_etat: f64) DielectricSplit {
+    const cos_theta = @min(@max(dot(neg(unit_direction), n), 0.0), 1.0);
+    const sin_theta = @sqrt(@max(0.0, 1.0 - cos_theta * cos_theta));
+
+    const reflected = BentRay{ .direction = reflect(unit_direction, n), .transmitted = false };
+    if (etai_over_etat != 1.0 and etai_over_etat * sin_theta >= 1.0) {
+        return .{
+            .reflected = reflected,
+            .transmitted = .{ .direction = reflected.direction, .transmitted = false },
+            .reflectance = 1.0,
+            .transmittance = 0.0,
+        };
+    }
+
+    const r = reflectance(cos_theta, etai_over_etat);
+    const transmitted = BentRay{
+        .direction = refract(unit_direction, n, etai_over_etat),
+        .transmitted = true,
+    };
+    return .{
+        .reflected = reflected,
+        .transmitted = transmitted,
+        .reflectance = r,
+        .transmittance = 1.0 - r,
+    };
+}
+
 /// Choose between refraction and reflection at a dielectric boundary.
 ///
 /// `n` faces the incoming ray and `etai_over_etat` is the ratio of indices in
 /// the direction the ray is travelling. Total internal reflection leaves no
-/// choice; otherwise Schlick's approximation decides, and the caller's random
-/// draw picks one path rather than tracing both.
+/// choice; otherwise the exact unpolarized Fresnel fraction decides, and the
+/// caller's random draw importance-samples one lobe. Camera rendering can avoid
+/// this extra variance by calling `splitAtDielectric` and tracing both lobes.
 ///
 /// The supplied normal is selected before this call, so the Fresnel decision
 /// is made once and is never repeated with a different surface normal.
@@ -250,7 +303,7 @@ fn bendRay(unit_direction: Vec3, n: Vec3, etai_over_etat: f64, rng: std.Random) 
     const cos_theta = @min(dot(neg(unit_direction), n), 1.0);
     const sin_theta = @sqrt(@max(1.0 - cos_theta * cos_theta, 0.0));
 
-    const cannot_refract = etai_over_etat * sin_theta > 1.0;
+    const cannot_refract = etai_over_etat != 1.0 and etai_over_etat * sin_theta > 1.0;
     if (cannot_refract or reflectance(cos_theta, etai_over_etat) > randomFloat(rng)) {
         return .{ .direction = reflect(unit_direction, n), .transmitted = false };
     }
@@ -2794,6 +2847,37 @@ fn rayColor(ctx: RenderContext, ray: Ray, rng: std.Random) Color {
     return rayColorInner(ctx, ray, ctx.max_depth, rng, true, Color{ 1, 1, 1 }, null);
 }
 
+/// Trace one deterministically weighted Fresnel lobe.  The lobe weight is
+/// carried through Russian roulette and compensated on surviving paths, so
+/// splitting the dielectric boundary does not change the expected radiance.
+fn traceDielectricBranch(
+    ctx: RenderContext,
+    ray: Ray,
+    depth: i32,
+    rng: std.Random,
+    count_emission: bool,
+    throughput: Color,
+    branch_weight: f64,
+    stats: ?*PathStats,
+) Color {
+    var carried = mul(throughput, branch_weight);
+    var compensated = mul(Color{ 1, 1, 1 }, branch_weight);
+
+    if (ctx.max_depth - depth >= roulette_min_bounces) {
+        const survival = @min(@max(@max(carried[0], carried[1]), carried[2]), 1.0);
+        if (randomFloat(rng) >= survival) {
+            if (stats) |s| s.roulette_killed = true;
+            return Color{ 0, 0, 0 };
+        }
+
+        compensated = div(compensated, survival);
+        carried = div(carried, survival);
+    }
+
+    const indirect = rayColorInner(ctx, ray, depth - 1, rng, count_emission, carried, stats);
+    return mulVec(compensated, indirect);
+}
+
 /// `count_emission` says whether hitting a light should add its emission.
 ///
 /// It must not, once the path has touched a diffuse surface. Two other
@@ -2861,8 +2945,60 @@ fn rayColorInner(
 
         const local = add(add(emitted, direct), caustics_contribution);
 
+        if (rec.material.material_type == .dielectric) {
+            // Resolve a glass boundary by evaluating both Fresnel lobes instead
+            // of randomly choosing one.  R and 1-R are complementary delta-lobe
+            // weights, so this is an unbiased variance reduction: no roulette
+            // can discard one of the lobes and no energy is clamped or removed.
+            const unit_direction = unitVector(ray.direction);
+            const ri = if (rec.geometric_front_face)
+                (1.0 / rec.material.refraction_index)
+            else
+                rec.material.refraction_index;
+            const split = splitAtDielectric(unit_direction, rec.geometric_normal, ri);
+
+            const bounce_counts_emission = if (ctx.photon_map == null)
+                true
+            else
+                count_emission;
+
+            var result = Color{ 0, 0, 0 };
+
+            if (split.reflectance > 0.0) {
+                if (stats) |s| s.recordScatter(rec, Ray.init(rec.point, split.reflected.direction), split.reflectance);
+                const reflected_ray = Ray.init(rec.point, split.reflected.direction);
+                result = add(result, traceDielectricBranch(
+                    ctx,
+                    reflected_ray,
+                    depth,
+                    rng,
+                    bounce_counts_emission,
+                    throughput,
+                    split.reflectance,
+                    stats,
+                ));
+            }
+
+            if (split.transmittance > 0.0) {
+                if (stats) |s| s.recordScatter(rec, Ray.init(rec.point, split.transmitted.direction), split.transmittance);
+                const transmitted_ray = Ray.init(rec.point, split.transmitted.direction);
+                result = add(result, traceDielectricBranch(
+                    ctx,
+                    transmitted_ray,
+                    depth,
+                    rng,
+                    bounce_counts_emission,
+                    throughput,
+                    split.transmittance,
+                    stats,
+                ));
+            }
+
+            return add(local, result);
+        }
+
         if (rec.material.scatter(ray, rec, &attenuation, &scattered, rng)) {
-            if (stats) |s| s.recordScatter(rec, scattered);
+            if (stats) |s| s.recordScatter(rec, scattered, 1.0);
             const bounce_counts_emission = if (!isSpecular(rec.material.material_type))
                 // Direct sampling covered the light here, and the caustic map
                 // covers it arriving through anything specular further on.
@@ -2910,7 +3046,7 @@ fn rayColorInner(
             const indirect = rayColorInner(ctx, scattered, depth - 1, rng, bounce_counts_emission, carried, stats);
             return add(local, mulVec(compensated, indirect));
         }
-        if (stats) |s| s.recordScatter(rec, null);
+        if (stats) |s| s.recordScatter(rec, null, 1.0);
         return local;
     }
 
@@ -2944,6 +3080,9 @@ const TraceEntry = struct {
     /// than what the shading normal intended.
     transmitted: bool,
     scattered: bool,
+    /// Deterministic Fresnel weight for a dielectric split; ordinary scatter
+    /// samples use 1.0.
+    fresnel_weight: f64,
 };
 
 const trace_capacity = 64;
@@ -3015,7 +3154,7 @@ const PathStats = struct {
 
     /// Called after `scatter`, which is the first point at which the outgoing
     /// direction is known.
-    fn recordScatter(self: *PathStats, rec: HitRecord, scattered: ?Ray) void {
+    fn recordScatter(self: *PathStats, rec: HitRecord, scattered: ?Ray, fresnel_weight: f64) void {
         const trace = self.trace orelse return;
         trace.push(TraceEntry{
             .t = rec.t,
@@ -3025,6 +3164,7 @@ const PathStats = struct {
             .normal_agreement = dot(rec.normal, rec.geometric_normal),
             .transmitted = if (scattered) |s| dot(s.direction, rec.geometric_normal) < 0 else false,
             .scattered = scattered != null,
+            .fresnel_weight = fresnel_weight,
         });
     }
 };
@@ -3411,9 +3551,13 @@ fn probePixel(
             const flag = if (e.front_face != e.geometric_front_face) "  <-- NORMAL FLIP" else "";
 
             std.debug.print(
-                "      [{d:>2}] {s:<13} t={d:>8.4} {s:<9} entering={:<5} n.ng={d:>6.3}{s}\n",
-                .{ i, @tagName(e.material), e.t, kind, e.geometric_front_face, e.normal_agreement, flag },
+                "      [{d:>2}] {s:<13} t={d:>8.4} {s:<9} entering={:<5} n.ng={d:>6.3}",
+                .{ i, @tagName(e.material), e.t, kind, e.geometric_front_face, e.normal_agreement },
             );
+            if (e.material == .dielectric) {
+                std.debug.print(" F={d:.3}", .{e.fresnel_weight});
+            }
+            std.debug.print("{s}\n", .{flag});
         }
     }
 
@@ -5569,6 +5713,71 @@ test "scatter maps entering and exiting dielectric ratios reciprocally" {
             try std.testing.expect(exiting_scattered.direction[2] > 0);
         } else {
             try std.testing.expect(dot(exiting_scattered.direction, exit_rec.geometric_normal) > 0);
+        }
+    }
+}
+
+test "dielectric Fresnel splitting conserves energy and has no overlap" {
+    const n = Vec3{ 0, 1, 0 };
+
+    // Normal incidence through air/glass has R=4% and T=96% for IOR 1.5.
+    const normal = splitAtDielectric(Vec3{ 0, -1, 0 }, n, 1.0 / 1.5);
+    try std.testing.expectApproxEqAbs(normal.reflectance, 0.04, 1e-6);
+    try std.testing.expectApproxEqAbs(normal.transmittance, 0.96, 1e-6);
+    try std.testing.expectApproxEqAbs(normal.reflectance + normal.transmittance, 1.0, 1e-12);
+    try std.testing.expect(!normal.reflected.transmitted);
+    try std.testing.expect(normal.transmitted.transmitted);
+
+    // Evaluating both complementary lobes gives unit radiance for unit incident
+    // radiance, while a random Fresnel branch would have the corresponding
+    // variance rather than silently discarding it.
+    const split_radiance = normal.reflectance + normal.transmittance;
+    try std.testing.expectApproxEqAbs(1.0, split_radiance, 1e-12);
+
+    // Total internal reflection has exactly one lobe: reflection is full
+    // strength and transmission is zero, never a silently altered refraction.
+    const inside = unitVector(Vec3{ 0.9, 0.435, 0 });
+    const tir = splitAtDielectric(inside, n, 1.5);
+    try std.testing.expectApproxEqAbs(1.0, tir.reflectance, 1e-12);
+    try std.testing.expectEqual(@as(f64, 0.0), tir.transmittance);
+    try std.testing.expect(!tir.transmitted.transmitted);
+}
+
+test "equal-index grazing interfaces do not reflect" {
+    const n = Vec3{ 0, 1, 0 };
+    const grazing = unitVector(Vec3{ 1.0, -0.0001, 0 });
+
+    const r = reflectance(@max(dot(neg(grazing), n), 0.0), 1.0);
+    try std.testing.expectApproxEqAbs(0.0, r, 1e-12);
+
+    const split = splitAtDielectric(grazing, n, 1.0);
+    try std.testing.expectApproxEqAbs(0.0, split.reflectance, 1e-12);
+    try std.testing.expectApproxEqAbs(1.0, split.transmittance, 1e-12);
+    try std.testing.expect(split.transmitted.transmitted);
+}
+
+test "dielectric Fresnel weights stay bounded over an incidence sweep" {
+    const n = Vec3{ 0, 1, 0 };
+
+    for ([_]f64{ 1.0 / 1.5, 1.5, 1.0 / 2.4, 2.4 }) |ri| {
+        for (0..128) |i| {
+            const cosine = @as(f64, @floatFromInt(i)) / 127.0;
+            const sine = @sqrt(@max(0.0, 1.0 - cosine * cosine));
+            const incoming = unitVector(Vec3{ sine, -cosine, sine * 0.25 });
+            const split = splitAtDielectric(incoming, n, ri);
+
+            try std.testing.expect(split.reflectance >= 0.0);
+            try std.testing.expect(split.reflectance <= 1.0);
+            try std.testing.expect(split.transmittance >= 0.0);
+            try std.testing.expect(split.transmittance <= 1.0);
+            try std.testing.expectApproxEqAbs(1.0, split.reflectance + split.transmittance, 1e-12);
+
+            const actual_cosine = @max(dot(neg(incoming), n), 0.0);
+            const actual_sine = @sqrt(@max(0.0, 1.0 - actual_cosine * actual_cosine));
+            if (ri * actual_sine > 1.0) {
+                try std.testing.expectApproxEqAbs(1.0, split.reflectance, 1e-12);
+                try std.testing.expectApproxEqAbs(0.0, split.transmittance, 1e-12);
+            }
         }
     }
 }

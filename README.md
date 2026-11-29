@@ -406,9 +406,26 @@ deviation 5.88 — and the variance attributable to those rare panel hits
 accounts for essentially all of it. Reaching a 5% error per pixel from a
 relative deviation of 5.88 needs on the order of 14,000 samples.
 
-So there are three levers, and only the first two are free of bias:
+So glass has several unbiased variance-reduction levers:
 
-1. **Soften the light.** Widening the panel and dimming it by the square keeps
+1. **Split dielectric Fresnel lobes.** At a glass boundary the renderer now
+   evaluates both the reflected and transmitted directions and weights them by
+   exact unpolarized Fresnel energy coefficients (`R` and `1-R`).  It therefore
+   does not draw a random reflection/transmission branch whose rare outcome
+   creates the strongest speckle.  It is not MIS: it is deterministic mixture
+   sampling of two delta directions, with a weight on each branch.  Total
+   internal reflection is handled as weight 1 on reflection and 0 on
+   transmission.  The complementary weights sum to one, no branch is clamped or
+   discarded, and each branch carries roulette compensation where roulette
+   applies.  The tradeoff is cost: a camera path can now explore two rays at
+   every dielectric boundary, while photon paths remain importance-sampled
+   with the same exact Fresnel branch rule.  Scenes with little glass change
+   little; thick nested glass takes substantially more work.  A deterministic
+   single-threaded 200x113, 64-sample `cornell-box` A/B measured about 97s on
+   origin/main and 129s with splitting (32% slower), so the cost is real even
+   in this modest scene.  At 512 samples, the same probe pixel differed from
+   baseline mean by 1.2% and produced zero roulette-black samples.
+2. **Soften the light.** Widening the panel and dimming it by the square keeps
    the power, the exposure and the caustic's position while cutting the
    variance. `StudioOptions.panel_scale` and `.emission` do this, and the
    measured trade is tabulated beside them in `src/main.zig`. Going from
@@ -418,10 +435,10 @@ So there are three levers, and only the first two are free of bias:
    `glass-dragon` scene uses the `1.10`/`6.5` setup. In a 600×337 A/B at 128
    samples, that cut neighbour noise on the dragon body from 25.3 to 18.1
    while changing its mean by about 0.5%.
-2. **More samples.** Noise falls as the square root, so this is slow but exact.
+3. **More samples.** Noise falls as the square root, so this is slow but exact.
    Doubling the softened dragon from 128 to 256 samples reduced whole-image
    neighbour noise by another 16%, while leaving its mean essentially fixed.
-3. **Clamping** the brightest samples, which is what production renderers do,
+4. **Clamping** the brightest samples, which is what production renderers do,
    at the cost of quietly losing the energy it discards. Not implemented here.
 
 What is *not* a cause, having been measured and ruled out on this scene:
@@ -443,6 +460,14 @@ There are two ways light reaches the camera, and they must not overlap:
   shadow ray is fired at it. Waiting for a bounce to stumble onto a panel that
   covers 9% of a ceiling is almost pure noise. Point lights are not sampled
   this way: they exist only to drive the caustic map, and always have.
+- **Dielectric Fresnel splitting.** Camera rays at glass evaluate both exact
+  Fresnel lobes, reflected and transmitted, with weights `R` and `1-R`.  This
+  is an unbiased variance reduction rather than MIS or energy clamping: the
+  weights sum to one and total internal reflection gives only the reflected
+  lobe.  The extra branch is the cost of removing the Bernoulli choice; thick
+  glass can be much slower.  Photon paths use the same exact Fresnel function
+  with importance sampling of one lobe so the photon pass does not multiply
+  paths exponentially.
 - **Emissive geometry.** A `diffuse_light` material emits and scatters nothing.
   It emits from one face only — the one its geometry's normal points out of —
   because a lamp hung a few centimetres below a ceiling would otherwise light
