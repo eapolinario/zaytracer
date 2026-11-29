@@ -2922,11 +2922,14 @@ const TraceEntry = struct {
     material: MaterialType,
     /// Which side the shading normal says the ray arrived on.
     front_face: bool,
-    /// Which side the triangle itself says. When these differ, a dielectric has
-    /// just used the wrong index of refraction.
+    /// Which side the triangle itself says. When these differ, the shading
+    /// normal disagrees with the surface; dielectric scattering does not use
+    /// the shading side.
     geometric_front_face: bool,
-    /// How far the shading normal has been bent away from the surface, as the
-    /// cosine between the two. 1.0 is a flat-shaded hit.
+    /// Agreement between the shading and geometric normals, as their cosine.
+    /// 1.0 is a flat-shaded or otherwise agreeing hit; lower values are only a
+    /// normal-disagreement diagnostic, not evidence that dielectric scattering
+    /// used the shading normal.
     normal_agreement: f64,
     /// Whether the scattered ray crossed to the far side of the surface. For
     /// glass this separates transmission from reflection, and it is measured
@@ -2968,12 +2971,11 @@ const PathStats = struct {
     /// Hits where the interpolated shading normal and the triangle's own normal
     /// disagreed about which side of the surface the ray arrived on.
     ///
-    /// On a dielectric this picks the wrong index of refraction -- 1.5 for a
-    /// ray entering glass instead of 1/1.5 -- which usually forces a spurious
-    /// total internal reflection.
+    /// This is a diagnostic for disagreement between the two normals. Current
+    /// dielectric scattering uses the geometric side and does not derive IOR
+    /// from this shading-normal result.
     normal_flips: u32 = 0,
-    /// Of those, how many were on a dielectric, where it actually changes the
-    /// physics rather than just tilting a diffuse shading term.
+    /// Of those, how many were on a dielectric surface.
     dielectric_normal_flips: u32 = 0,
 
     /// Details of the first surface the camera ray met, for the views that ask
@@ -3031,8 +3033,8 @@ const DebugView = enum {
     /// shows how far interpolation is bending the surface.
     geometric_normals,
     /// Red where a hit had the two normals disagreeing about which side the ray
-    /// came from, brightest where it happened on glass. This is the wrong-IOR
-    /// condition, and the one to look at first for speckled dielectrics.
+    /// came from, brightest where it happened on glass. It diagnoses normal
+    /// disagreement rather than claiming the current dielectric path used it.
     normal_flip,
     /// How many surfaces the path touched, black through blue to red, saturating
     /// at `max_depth`.
@@ -3232,8 +3234,8 @@ fn renderPixel(
 /// The views show where a problem is; this shows what the renderer did there.
 /// It answers, for a single pixel, the questions the images can only hint at:
 /// whether a bright sample came from the lamp or from the floor, whether glass
-/// transmitted or reflected, and whether the shading normal was still pointing
-/// the same way as the surface underneath it.
+/// transmitted or reflected, and how the shading normal agreed with the
+/// geometric surface underneath it.
 ///
 /// Paths are printed in full up to `verbose_samples`, because a wall of them
 /// stops being readable; the rest are still traced, so the summary at the end
@@ -3308,8 +3310,8 @@ fn probePixel(
                 "reflected";
 
             // A flip means the shading normal and the triangle disagreed about
-            // which side the ray came from, so the dielectric branch above ran
-            // with the reciprocal of the index of refraction it needed.
+            // which side the ray came from. The probe reports the geometric side
+            // above because that is the side dielectric scattering actually uses.
             const flag = if (e.front_face != e.geometric_front_face) "  <-- NORMAL FLIP" else "";
 
             std.debug.print(
@@ -4143,7 +4145,7 @@ fn printDebugViews() void {
         \\  off                Ordinary render (default)
         \\  normals            Shading normal of the first surface hit
         \\  geometric-normals  The triangle's own normal, for comparison
-        \\  normal-flip        Red where the two disagree on glass: wrong IOR
+        \\  normal-flip        Red where the shading and geometric normals disagree
         \\  bounces            Path length, black through blue to red
         \\  termination        Red depth-exhausted, green roulette, blue escaped
         \\  material           Glass blue, metal yellow, matte grey, lights white
