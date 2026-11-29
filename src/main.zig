@@ -3185,17 +3185,33 @@ const SampleSpread = struct {
 /// Runtime controls for variance-aware per-pixel antialiasing.
 ///
 /// Adaptive sampling is opt-in: fixed rendering never consults this struct.
+const AdaptiveValidationError = enum {
+    zero_minimum,
+    minimum_above_fixed_budget,
+    maximum_above_fixed_budget,
+    maximum_below_minimum,
+    negative_threshold,
+    non_finite_threshold,
+};
+
 const AdaptiveSampling = struct {
     enabled: bool,
     minimum: u32,
     maximum: u32,
     threshold: f64,
 
-    fn isValid(self: AdaptiveSampling) bool {
-        return self.minimum > 0 and
-            self.maximum >= self.minimum and
-            std.math.isFinite(self.threshold) and
-            self.threshold >= 0;
+    fn validationError(self: AdaptiveSampling, fixed_budget: u32) ?AdaptiveValidationError {
+        if (self.minimum == 0) return .zero_minimum;
+        if (self.minimum > fixed_budget) return .minimum_above_fixed_budget;
+        if (self.maximum > fixed_budget) return .maximum_above_fixed_budget;
+        if (self.maximum < self.minimum) return .maximum_below_minimum;
+        if (!std.math.isFinite(self.threshold)) return .non_finite_threshold;
+        if (self.threshold < 0) return .negative_threshold;
+        return null;
+    }
+
+    fn isValid(self: AdaptiveSampling, fixed_budget: u32) bool {
+        return self.validationError(fixed_budget) == null;
     }
 
     /// Stop once the requested minimum is reached and the relative luminance
@@ -4235,9 +4251,18 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
         .maximum = adaptive_maximum,
         .threshold = adaptive_threshold,
     };
-    if (adaptive.enabled and !adaptive.isValid()) {
-        std.debug.print("Error: adaptive bounds require 1 <= --adaptive-min <= --adaptive-max, and --adaptive-threshold must be finite and >= 0\n", .{});
-        return error.InvalidAdaptive;
+    if (adaptive.enabled) {
+        if (adaptive.validationError(build_options.samples_per_pixel)) |validation_error| {
+            switch (validation_error) {
+                .zero_minimum => std.debug.print("Error: --adaptive-min must be at least 1\n", .{}),
+                .minimum_above_fixed_budget => std.debug.print("Error: --adaptive-min ({d}) exceeds fixed -Dsamples budget ({d}); adaptive bounds must not exceed -Dsamples\n", .{ adaptive.minimum, build_options.samples_per_pixel }),
+                .maximum_above_fixed_budget => std.debug.print("Error: --adaptive-max ({d}) exceeds fixed -Dsamples budget ({d}); adaptive bounds must not exceed -Dsamples\n", .{ adaptive.maximum, build_options.samples_per_pixel }),
+                .maximum_below_minimum => std.debug.print("Error: adaptive bounds require 1 <= --adaptive-min <= --adaptive-max\n", .{}),
+                .negative_threshold => std.debug.print("Error: --adaptive-threshold must be greater than or equal to 0\n", .{}),
+                .non_finite_threshold => std.debug.print("Error: --adaptive-threshold must be finite (not NaN or infinite)\n", .{}),
+            }
+            return error.InvalidAdaptive;
+        }
     }
 
     return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe, .adaptive = adaptive };
@@ -4263,7 +4288,8 @@ fn printUsage() void {
         \\  -h, --help           Show this help and exit
         \\
         \\Adaptive sampling is off by default. Its parameters do not alter fixed
-        \\-Dsamples rendering unless --adaptive is present.
+        \\-Dsamples rendering unless --adaptive is present. Adaptive min/max are
+        \\bounded by -Dsamples and values above that fixed budget are rejected.
         \\
         \\Image size, fixed sample count, multithreading and the std.Io backend are
         \\build options; see the README for -Dwidth, -Dsamples, -Dmultithreading
@@ -5078,7 +5104,7 @@ test "adaptive sampling respects minimum maximum and threshold" {
         .maximum = 5,
         .threshold = 0.01,
     };
-    try std.testing.expect(config.isValid());
+    try std.testing.expect(config.isValid(5));
 
     var variable = SampleSpread{};
     try std.testing.expect(config.shouldContinue(variable));
@@ -5095,13 +5121,132 @@ test "adaptive sampling respects minimum maximum and threshold" {
         .minimum = 0,
         .maximum = 5,
         .threshold = 0.01,
-    }).isValid());
+    }).isValid(5));
     try std.testing.expect(!(AdaptiveSampling{
         .enabled = true,
         .minimum = 6,
         .maximum = 5,
         .threshold = 0.01,
-    }).isValid());
+    }).isValid(5));
+}
+
+test "adaptive threshold stops exactly at the threshold boundary" {
+    const config = AdaptiveSampling{
+        .enabled = true,
+        .minimum = 2,
+        .maximum = 5,
+        .threshold = 0.5,
+    };
+    var spread = SampleSpread{};
+    spread.add(Color{ 1, 1, 1 });
+    spread.add(Color{ 3, 3, 3 });
+
+    try std.testing.expectEqual(@as(f64, 0.5), spread.relativeDeviation());
+    try std.testing.expect(!config.shouldContinue(spread));
+}
+
+test "adaptive thresholds reject negative NaN and infinite values" {
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 1,
+        .maximum = 5,
+        .threshold = -0.01,
+    }).isValid(5));
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 1,
+        .maximum = 5,
+        .threshold = std.math.nan(f64),
+    }).isValid(5));
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 1,
+        .maximum = 5,
+        .threshold = std.math.inf(f64),
+    }).isValid(5));
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 1,
+        .maximum = 5,
+        .threshold = -std.math.inf(f64),
+    }).isValid(5));
+}
+
+test "adaptive bounds enforce the fixed sample budget" {
+    try std.testing.expect((AdaptiveSampling{
+        .enabled = true,
+        .minimum = 10,
+        .maximum = 20,
+        .threshold = 0.05,
+    }).isValid(20));
+    try std.testing.expect((AdaptiveSampling{
+        .enabled = true,
+        .minimum = 20,
+        .maximum = 20,
+        .threshold = 0.05,
+    }).isValid(20));
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 21,
+        .maximum = 21,
+        .threshold = 0.05,
+    }).isValid(20));
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 10,
+        .maximum = 21,
+        .threshold = 0.05,
+    }).isValid(20));
+    try std.testing.expect(!(AdaptiveSampling{
+        .enabled = true,
+        .minimum = 11,
+        .maximum = 10,
+        .threshold = 0.05,
+    }).isValid(20));
+}
+
+test "fixed and adaptive RenderedPixel preserve their sample counts" {
+    const primitives: []Primitive = &.{};
+    const world = try BVH.init(std.testing.allocator, primitives);
+    const ctx = RenderContext{
+        .world = world,
+        .background = .{ .solid = Color{ 0.5, 0.5, 0.5 } },
+    };
+    const camera = Camera.init(
+        Point3{ 0, 0, 0 },
+        Point3{ 0, 0, -1 },
+        Point3{ 0, 1, 0 },
+        90,
+        1,
+        1,
+        0,
+        1,
+    );
+    var prng = std.Random.DefaultPrng.init(123);
+
+    const fixed = renderPixel(
+        ctx,
+        camera,
+        0,
+        0,
+        7,
+        prng.random(),
+        .off,
+        AdaptiveSampling{ .enabled = false, .minimum = 1, .maximum = 7, .threshold = 0.05 },
+    );
+    try std.testing.expectEqual(@as(u32, 7), fixed.samples);
+
+    const adaptive = renderPixel(
+        ctx,
+        camera,
+        0,
+        0,
+        7,
+        prng.random(),
+        .off,
+        AdaptiveSampling{ .enabled = true, .minimum = 3, .maximum = 7, .threshold = 0.05 },
+    );
+    try std.testing.expectEqual(@as(u32, 3), adaptive.samples);
 }
 
 test "adaptive sampling converges quickly for zero-radiance pixels" {

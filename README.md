@@ -170,9 +170,14 @@ zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=20 -- \
 | CLI option | Default | Description |
 | --- | --- | --- |
 | `--adaptive` | off | Enables variance-aware per-pixel sampling; it must be present explicitly |
-| `--adaptive-min=<n>` | `min(4, -Dsamples)` | Samples every pixel at least this many times |
-| `--adaptive-max=<n>` | `-Dsamples` | Hard upper bound for adaptive samples in each pixel |
+| `--adaptive-min=<n>` | `min(4, -Dsamples)` | Samples every pixel at least this many times; bounded by `-Dsamples` |
+| `--adaptive-max=<n>` | `-Dsamples` | Hard upper bound for adaptive samples in each pixel; bounded by `-Dsamples` |
 | `--adaptive-threshold=<x>` | `0.05` | Converges when relative luminance standard deviation is at or below this value |
+
+Both adaptive bounds must be at or below the fixed `-Dsamples` budget. The CLI
+rejects `--adaptive-min` or `--adaptive-max` above that budget; it also rejects
+an inverted range, zero minimum, negative threshold, and NaN or infinite
+threshold values. The threshold must be finite and non-negative.
 
 The renderer starts with `--adaptive-min`, measures the luminance distribution,
 and stops when the pixel converges or reaches `--adaptive-max`. Black pixels
