@@ -3386,6 +3386,97 @@ fn averageRenderedPixel(rendered: RenderedPixel) Color {
     return div(rendered.color, @as(f64, @floatFromInt(rendered.samples)));
 }
 
+/// Totals shared by the human and JSON probe summaries. Computing these once
+/// prevents the two formats from drifting as diagnostics are changed.
+const ProbeTotals = struct {
+    sample_count: u32,
+    mean_radiance: f64,
+    max_radiance: f64,
+    relative_deviation: f64,
+    peak_to_mean_ratio: f64,
+    firefly_outlier_count: u32,
+    roulette_termination_count: u32,
+    roulette_killed_black_count: u32,
+    depth_termination_count: u32,
+    normal_disagreement_count: u32,
+
+    fn fromSpread(
+        spread: SampleSpread,
+        outliers: u32,
+        killed: u32,
+        killed_black: u32,
+        exhausted: u32,
+        normal_disagreements: u32,
+    ) ProbeTotals {
+        return .{
+            .sample_count = spread.count,
+            .mean_radiance = spread.mean(),
+            .max_radiance = spread.max,
+            .relative_deviation = spread.relativeDeviation(),
+            .peak_to_mean_ratio = spread.peakRatio(),
+            .firefly_outlier_count = outliers,
+            .roulette_termination_count = killed,
+            .roulette_killed_black_count = killed_black,
+            .depth_termination_count = exhausted,
+            .normal_disagreement_count = normal_disagreements,
+        };
+    }
+};
+
+const ProbeNormalFields = struct {
+    shading_front_face: []const u8,
+    geometric_front_face: []const u8,
+    normal_agreement: []const u8,
+};
+
+const ProbeSurface = struct {
+    t: f64,
+    material: []const u8,
+    kind: []const u8,
+    /// True for the side selected by the interpolated shading normal.
+    shading_front_face: bool,
+    /// True for the side selected by the triangle's geometric normal.
+    geometric_front_face: bool,
+    /// Cosine between shading and geometric normals; 1.0 means agreement.
+    normal_agreement: f64,
+    /// Whether the outgoing ray crossed relative to the geometric normal.
+    transmitted: bool,
+    scattered: bool,
+};
+
+const ProbeSample = struct {
+    index: u32,
+    bounces: u32,
+    radiance: f64,
+    ending: []const u8,
+    outlier: bool,
+    trace_surfaces: []const ProbeSurface,
+};
+
+const ProbeReport = struct {
+    pixel: struct { x: u32, y: u32 },
+    sample_count: u32,
+    mean_radiance: f64,
+    max_radiance: f64,
+    relative_deviation: f64,
+    peak_to_mean_ratio: f64,
+    firefly_outlier_count: u32,
+    roulette_termination_count: u32,
+    roulette_killed_black_count: u32,
+    depth_termination_count: u32,
+    normal_disagreement_count: u32,
+    normal_disagreement_scope: []const u8,
+    normal_fields: ProbeNormalFields,
+    samples: []const ProbeSample,
+};
+
+fn probeEnding(stats: PathStats) []const u8 {
+    if (stats.exhausted) return "depth_exhausted";
+    if (stats.roulette_killed) return "roulette";
+    if (stats.escaped) return "escaped_to_background";
+    return "absorbed";
+}
+
 /// Render one pixel, in whichever view was asked for.
 ///
 /// Returns the value already multiplied by the count used for this pixel,
@@ -3482,15 +3573,17 @@ fn renderPixel(
 /// than the pixel's mean is printed however late it turns up: those are the
 /// fireflies, and finding one is usually the point of probing at all.
 fn probePixel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
     ctx: RenderContext,
     camera: Camera,
     x: u32,
     y: u32,
     samples: u32,
+    format: ProbeFormat,
     rng: std.Random,
-) void {
+) !void {
     const verbose_samples = 12;
-    std.debug.print("\nAGGREGATE BRANCH-TREE PROBE: pixel ({d}, {d}) with {d} samples (dielectric branches are summed)\n", .{ x, y, samples });
 
     var spread = SampleSpread{};
     var flipped_samples: u32 = 0;
@@ -3498,6 +3591,20 @@ fn probePixel(
     var killed: u32 = 0;
     var killed_black: u32 = 0;
     var exhausted: u32 = 0;
+
+    var json_samples: ?[]ProbeSample = null;
+    var json_items_initialized: u32 = 0;
+    if (format == .json) {
+        json_samples = try allocator.alloc(ProbeSample, samples);
+    }
+    defer if (json_samples) |items| {
+        for (items[0..json_items_initialized]) |item| allocator.free(item.trace_surfaces);
+        allocator.free(items);
+    };
+
+    if (format == .human) {
+        std.debug.print("\nAGGREGATE BRANCH-TREE PROBE: pixel ({d}, {d}) with {d} samples (dielectric branches are summed)\n", .{ x, y, samples });
+    }
 
     var sample: u32 = 0;
     while (sample < samples) : (sample += 1) {
@@ -3508,79 +3615,147 @@ fn probePixel(
         if (stats.exhausted) exhausted += 1;
         if (stats.roulette_killed) {
             killed += 1;
-            // A path killed on glass returns whatever the surface contributed
-            // locally, and glass contributes nothing: no emission, and neither
-            // direct light nor caustics are gathered on a specular surface. So
-            // the sample is not merely dimmed, it is black.
             if (luminance(radiance) <= 0.0) killed_black += 1;
         }
 
         const l = luminance(radiance);
-        // Compared against the mean of the samples before this one, so the test
-        // does not need a second pass or a threshold picked in advance.
         const outlier = spread.count > 4 and l > 10.0 * spread.mean();
         if (outlier) outliers += 1;
         spread.add(radiance);
 
-        if (sample >= verbose_samples and !outlier) continue;
+        if (format == .json) {
+            const surfaces = try allocator.alloc(ProbeSurface, trace.len);
+            for (trace.entries[0..trace.len], surfaces) |e, *surface| {
+                const kind = if (!e.scattered)
+                    "absorbed"
+                else if (e.material != .dielectric)
+                    "scattered"
+                else if (e.transmitted)
+                    "refracted"
+                else
+                    "reflected";
+                surface.* = .{
+                    .t = e.t,
+                    .material = @tagName(e.material),
+                    .kind = kind,
+                    .shading_front_face = e.front_face,
+                    .geometric_front_face = e.geometric_front_face,
+                    .normal_agreement = e.normal_agreement,
+                    .transmitted = e.transmitted,
+                    .scattered = e.scattered,
+                };
+            }
+            json_samples.?[sample] = .{
+                .index = sample,
+                .bounces = stats.bounces,
+                .radiance = l,
+                .ending = probeEnding(stats),
+                .outlier = outlier,
+                .trace_surfaces = surfaces,
+            };
+            json_items_initialized = sample + 1;
+        } else {
+            if (sample >= verbose_samples and !outlier) continue;
 
-        const ending = if (stats.exhausted)
-            "depth exhausted"
-        else if (stats.roulette_killed)
-            "roulette"
-        else if (stats.escaped)
-            "escaped to background"
-        else
-            "absorbed";
-
-        std.debug.print(
-            "  sample {d:>3}: L={d:>9.3}  bounces={d:>3}  {s}{s}\n",
-            .{ sample, l, stats.bounces, ending, if (outlier) "   *** FIREFLY ***" else "" },
-        );
-
-        for (trace.entries[0..trace.len], 0..) |e, i| {
-            const kind = if (!e.scattered)
-                "absorbed"
-            else if (e.material != .dielectric)
-                "scattered"
-            else if (e.transmitted)
-                "refracted"
+            const ending_value = probeEnding(stats);
+            const ending = if (std.mem.eql(u8, ending_value, "depth_exhausted"))
+                "depth exhausted"
+            else if (std.mem.eql(u8, ending_value, "roulette"))
+                "roulette"
+            else if (std.mem.eql(u8, ending_value, "escaped_to_background"))
+                "escaped to background"
             else
-                "reflected";
-
-            // A flip means the shading normal and the triangle disagreed about
-            // which side the ray came from. The probe reports the geometric side
-            // above because that is the side dielectric scattering actually uses.
-            const flag = if (e.front_face != e.geometric_front_face) "  <-- NORMAL FLIP" else "";
+                "absorbed";
 
             std.debug.print(
-                "      [{d:>2}] {s:<13} t={d:>8.4} {s:<9} entering={:<5} n.ng={d:>6.3}",
-                .{ i, @tagName(e.material), e.t, kind, e.geometric_front_face, e.normal_agreement },
+                "  sample {d:>3}: L={d:>9.3}  bounces={d:>3}  {s}{s}\n",
+                .{ sample, l, stats.bounces, ending, if (outlier) "   *** FIREFLY ***" else "" },
             );
-            if (e.material == .dielectric) {
-                std.debug.print(" F={d:.3}", .{e.fresnel_weight});
+
+            for (trace.entries[0..trace.len], 0..) |e, i| {
+                const kind = if (!e.scattered)
+                    "absorbed"
+                else if (e.material != .dielectric)
+                    "scattered"
+                else if (e.transmitted)
+                    "refracted"
+                else
+                    "reflected";
+
+                const flag = if (e.front_face != e.geometric_front_face) "  <-- NORMAL FLIP" else "";
+
+                std.debug.print(
+                    "      [{d:>2}] {s:<13} t={d:>8.4} {s:<9} entering={:<5} n.ng={d:>6.3}",
+                    .{ i, @tagName(e.material), e.t, kind, e.geometric_front_face, e.normal_agreement },
+                );
+                if (e.material == .dielectric) {
+                    std.debug.print(" F={d:.3}", .{e.fresnel_weight});
+                }
+                std.debug.print("{s}\n", .{flag});
             }
-            std.debug.print("{s}\n", .{flag});
         }
     }
 
-    std.debug.print("\n  aggregate branch-tree totals:\n", .{});
-    std.debug.print(
-        "  mean L={d:.4}  max L={d:.4}  peak/mean={d:.1}x  relative deviation={d:.2}\n",
-        .{ spread.mean(), spread.max, spread.peakRatio(), spread.relativeDeviation() },
-    );
-    std.debug.print("  samples more than 10x the running mean: {d}/{d}\n", .{ outliers, samples });
-    std.debug.print(
-        "  ended by roulette: {d}/{d} ({d} of them returning pure black)\n",
-        .{ killed, samples, killed_black },
-    );
-    std.debug.print("  ended by hitting the depth ceiling: {d}/{d}\n", .{ exhausted, samples });
-    std.debug.print("  samples with a normal flip on glass: {d}/{d}\n\n", .{ flipped_samples, samples });
+    const totals = ProbeTotals.fromSpread(spread, outliers, killed, killed_black, exhausted, flipped_samples);
+
+    if (format == .human) {
+        std.debug.print("\n  aggregate branch-tree totals:\n", .{});
+        std.debug.print(
+            "  mean L={d:.4}  max L={d:.4}  peak/mean={d:.1}x  relative deviation={d:.2}\n",
+            .{ totals.mean_radiance, totals.max_radiance, totals.peak_to_mean_ratio, totals.relative_deviation },
+        );
+        std.debug.print("  samples more than 10x the running mean: {d}/{d}\n", .{ totals.firefly_outlier_count, totals.sample_count });
+        std.debug.print(
+            "  ended by roulette: {d}/{d} ({d} of them returning pure black)\n",
+            .{ totals.roulette_termination_count, totals.sample_count, totals.roulette_killed_black_count },
+        );
+        std.debug.print("  ended by hitting the depth ceiling: {d}/{d}\n", .{ totals.depth_termination_count, totals.sample_count });
+        std.debug.print("  samples with a normal flip on glass: {d}/{d}\n\n", .{ totals.normal_disagreement_count, totals.sample_count });
+        return;
+    }
+
+    const report = ProbeReport{
+        .pixel = .{ .x = x, .y = y },
+        .sample_count = totals.sample_count,
+        .mean_radiance = totals.mean_radiance,
+        .max_radiance = totals.max_radiance,
+        .relative_deviation = totals.relative_deviation,
+        .peak_to_mean_ratio = totals.peak_to_mean_ratio,
+        .firefly_outlier_count = totals.firefly_outlier_count,
+        .roulette_termination_count = totals.roulette_termination_count,
+        .roulette_killed_black_count = totals.roulette_killed_black_count,
+        .depth_termination_count = totals.depth_termination_count,
+        .normal_disagreement_count = totals.normal_disagreement_count,
+        .normal_disagreement_scope = "samples with a dielectric hit whose interpolated shading normal disagrees about front face with the triangle geometric normal",
+        .normal_fields = .{
+            .shading_front_face = "interpolated surface shading normal side facing the incoming ray",
+            .geometric_front_face = "triangle geometric normal side facing the incoming ray; used by dielectric scattering",
+            .normal_agreement = "dot(shading_normal, geometric_normal); 1.0 means agreement",
+        },
+        .samples = json_samples orelse &.{},
+    };
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
+    try std.json.Stringify.value(report, .{ .whitespace = .indent_2 }, stdout);
+    try stdout.writeByte('\n');
+    try stdout.flush();
 }
 
 // ============================================================================
 // Camera
 // ============================================================================
+
+fn probeInBounds(camera: Camera, x: u32, y: u32) !void {
+    if (x >= camera.image_width or y >= camera.image_height) {
+        std.debug.print(
+            "Error: probe coordinate ({d}, {d}) is out of range; image is {d}x{d} pixels (valid x < {d}, y < {d})\n",
+            .{ x, y, camera.image_width, camera.image_height, camera.image_width, camera.image_height },
+        );
+        return error.ProbeOutOfBounds;
+    }
+}
 
 const Camera = struct {
     image_width: u32,
@@ -4320,12 +4495,18 @@ const StageTimer = struct {
 // Command Line
 // ============================================================================
 
+const ProbeFormat = enum {
+    human,
+    json,
+};
+
 const CliArgs = struct {
     scene: *const Scene,
     debug_view: DebugView = .off,
     /// Pixel to follow paths through instead of rendering, from `--probe=x,y`.
     probe: ?[2]u32 = null,
     adaptive: AdaptiveSampling,
+    probe_format: ProbeFormat = .human,
 };
 
 /// Returns null when the program has already said everything it was asked to
@@ -4342,6 +4523,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
     var adaptive_minimum: u32 = @min(build_options.samples_per_pixel, @as(u32, 4));
     var adaptive_maximum: u32 = build_options.samples_per_pixel;
     var adaptive_threshold: f64 = 0.05;
+    var probe_format: ProbeFormat = .human;
 
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -4419,6 +4601,22 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
                 std.debug.print("Error: --adaptive-threshold must be a number\n", .{});
                 return error.InvalidAdaptive;
             };
+        } else if (std.mem.startsWith(u8, arg, "--probe-format=") or std.mem.eql(u8, arg, "--probe-format")) {
+            const value = if (std.mem.startsWith(u8, arg, "--probe-format="))
+                arg["--probe-format=".len..]
+            else
+                it.next() orelse {
+                    std.debug.print("Error: --probe-format needs human or json\n", .{});
+                    return error.MissingProbeFormat;
+                };
+            probe_format = if (std.mem.eql(u8, value, "human"))
+                .human
+            else if (std.mem.eql(u8, value, "json"))
+                .json
+            else {
+                std.debug.print("Error: unknown probe format '{s}' (expected human or json)\n", .{value});
+                return error.UnknownProbeFormat;
+            };
         } else if (std.mem.startsWith(u8, arg, "--probe=")) {
             const value = arg["--probe=".len..];
             const comma = std.mem.indexOfScalar(u8, value, ',') orelse {
@@ -4470,7 +4668,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
         }
     }
 
-    return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe, .adaptive = adaptive };
+    return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe, .adaptive = adaptive, .probe_format = probe_format };
 }
 
 fn printUsage() void {
@@ -4490,6 +4688,7 @@ fn printUsage() void {
         \\  --adaptive-max=<n>   Maximum adaptive samples per pixel (default: -Dsamples)
         \\  --adaptive-threshold=<x>
         \\                       Relative luminance deviation to converge (default: 0.05)
+        \\  --probe-format=<fmt> Probe format: human (default) or json
         \\  -h, --help           Show this help and exit
         \\
         \\Adaptive sampling is off by default. Its parameters do not alter fixed
@@ -4824,7 +5023,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // A probe answers a question about a handful of paths, so it prints and
         // stops rather than leaving a half-written image behind.
         var probe_prng = std.Random.DefaultPrng.init(42);
-        probePixel(render_ctx, camera, p[0], p[1], samples_per_pixel, probe_prng.random());
+        try probeInBounds(camera, p[0], p[1]);
+        try probePixel(allocator, io, render_ctx, camera, p[0], p[1], samples_per_pixel, args.probe_format, probe_prng.random());
         return;
     }
 
@@ -5298,6 +5498,102 @@ test "glass takes its side from the surface, not from an interpolated normal" {
     const reflection_fraction = @as(f64, @floatFromInt(reflected)) / @as(f64, @floatFromInt(trials));
     try std.testing.expect(reflection_fraction > 0.02);
     try std.testing.expect(reflection_fraction < 0.07);
+}
+
+test "probe coordinates are checked against camera image bounds" {
+    const camera = Camera.init(
+        Point3{ 0, 0, 0 },
+        Point3{ 0, 0, -1 },
+        Vec3{ 0, 1, 0 },
+        40.0,
+        16.0 / 9.0,
+        100,
+        0.0,
+        10.0,
+    );
+
+    try probeInBounds(camera, 0, 0);
+    try probeInBounds(camera, 99, camera.image_height - 1);
+    try std.testing.expectError(error.ProbeOutOfBounds, probeInBounds(camera, 100, 0));
+    try std.testing.expectError(error.ProbeOutOfBounds, probeInBounds(camera, 0, camera.image_height));
+}
+
+test "probe totals and JSON serialization use representative in-memory stats" {
+    var spread = SampleSpread{};
+    spread.add(Color{ 1, 1, 1 });
+    spread.add(Color{ 1, 1, 1 });
+    spread.add(Color{ 4, 4, 4 });
+
+    const totals = ProbeTotals.fromSpread(spread, 1, 2, 1, 1, 3);
+    try std.testing.expectEqual(@as(u32, 3), totals.sample_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), totals.mean_radiance, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), totals.max_radiance, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), totals.peak_to_mean_ratio, 1e-12);
+    try std.testing.expect(totals.relative_deviation > 0.7);
+    try std.testing.expect(totals.relative_deviation < 0.71);
+
+    const surfaces = [_]ProbeSurface{
+        .{
+            .t = 0.75,
+            .material = "dielectric",
+            .kind = "refracted",
+            .shading_front_face = false,
+            .geometric_front_face = true,
+            .normal_agreement = 0.995,
+            .transmitted = true,
+            .scattered = true,
+        },
+    };
+    const samples = [_]ProbeSample{
+        .{ .index = 0, .bounces = 2, .radiance = 1.0, .ending = "absorbed", .outlier = false, .trace_surfaces = surfaces[0..] },
+        .{ .index = 1, .bounces = 3, .radiance = 4.0, .ending = "escaped_to_background", .outlier = true, .trace_surfaces = surfaces[0..] },
+    };
+
+    const report = ProbeReport{
+        .pixel = .{ .x = 320, .y = 165 },
+        .sample_count = totals.sample_count,
+        .mean_radiance = totals.mean_radiance,
+        .max_radiance = totals.max_radiance,
+        .relative_deviation = totals.relative_deviation,
+        .peak_to_mean_ratio = totals.peak_to_mean_ratio,
+        .firefly_outlier_count = totals.firefly_outlier_count,
+        .roulette_termination_count = totals.roulette_termination_count,
+        .roulette_killed_black_count = totals.roulette_killed_black_count,
+        .depth_termination_count = totals.depth_termination_count,
+        .normal_disagreement_count = totals.normal_disagreement_count,
+        .normal_disagreement_scope = "representative test",
+        .normal_fields = .{
+            .shading_front_face = "shading side",
+            .geometric_front_face = "geometric side",
+            .normal_agreement = "shading dot geometric",
+        },
+        .samples = samples[0..],
+    };
+
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, report, .{});
+    defer std.testing.allocator.free(json);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+
+    try std.testing.expectEqual(@as(i64, 3), root.get("sample_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), root.get("firefly_outlier_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), root.get("roulette_termination_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), root.get("depth_termination_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), root.get("normal_disagreement_count").?.integer);
+
+    const json_samples = root.get("samples").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), json_samples.len);
+    try std.testing.expectEqual(@as(i64, 3), json_samples[1].object.get("bounces").?.integer);
+    try std.testing.expectEqualStrings("escaped_to_background", json_samples[1].object.get("ending").?.string);
+
+    const first_surfaces = json_samples[0].object.get("trace_surfaces").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), first_surfaces.len);
+    const surface = first_surfaces[0].object;
+    try std.testing.expectEqualStrings("dielectric", surface.get("material").?.string);
+    try std.testing.expectEqual(false, surface.get("shading_front_face").?.bool);
+    try std.testing.expectEqual(true, surface.get("geometric_front_face").?.bool);
 }
 
 test "heatColor saturates at the red endpoint" {

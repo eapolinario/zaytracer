@@ -386,6 +386,64 @@ so the output stays readable. `F` on a dielectric trace entry is that lobe's
 exact Fresnel weight (`R` or `1-R`, or `1.0` for total internal reflection); it
 is retained in the output so the printed branch tree can be checked against the
 aggregate radiance.
+so the output stays readable. The probe format is human-readable by default.
+Pass `--probe-format=json` for one machine-readable JSON document on stdout:
+
+```sh
+zig build run -Doptimize=ReleaseFast -Dwidth=600 -Dsamples=512 -- \
+  --scene=glass-dragon --probe=320,165 --probe-format=json > probe.json
+```
+
+The JSON report includes the pixel coordinates and the shared sample summary:
+mean/max radiance, relative deviation, firefly and termination totals, and
+normal-disagreement counts. It also includes every sampled path, with its
+bounces, luminance, stable ending name, and trace surfaces.
+
+```json
+{
+  "pixel": { "x": 320, "y": 165 },
+  "sample_count": 512,
+  "mean_radiance": 0.3263,
+  "max_radiance": 25.1404,
+  "relative_deviation": 5.88,
+  "firefly_outlier_count": 3,
+  "roulette_termination_count": 97,
+  "depth_termination_count": 0,
+  "normal_disagreement_count": 10,
+  "normal_fields": {
+    "shading_front_face": "interpolated surface shading normal side facing the incoming ray",
+    "geometric_front_face": "triangle geometric normal side facing the incoming ray; used by dielectric scattering",
+    "normal_agreement": "dot(shading_normal, geometric_normal); 1.0 means agreement"
+  },
+  "samples": [
+    {
+      "index": 419,
+      "bounces": 10,
+      "radiance": 25.140,
+      "ending": "absorbed",
+      "outlier": true,
+      "trace_surfaces": [
+        {
+          "material": "dielectric",
+          "kind": "refracted",
+          "shading_front_face": true,
+          "geometric_front_face": true,
+          "normal_agreement": 0.993,
+          "transmitted": true,
+          "scattered": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+`shading_front_face` records the interpolated normal's view of the ray's side;
+`geometric_front_face` records the triangle normal's view. The latter is what
+dielectric Fresnel/refraction uses. `normal_agreement` is their dot product,
+and the JSON `normal_disagreement_count` is the number of samples with a
+dielectric hit that disagreed in this front-face diagnostic, matching the
+human `samples with a normal flip on glass` total.
 
 The termination tallies are worth reading closely. A path ended by roulette
 brings back only what the surface it died on contributed locally, and a
