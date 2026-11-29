@@ -3,6 +3,10 @@ zig-cache/
 zig-out/
 .zig-cache/
 
+# Python cache artifacts
+__pycache__/
+*.py[cod]
+
 # Nix/direnv
 .direnv/
 
