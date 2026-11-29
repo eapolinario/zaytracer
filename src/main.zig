@@ -3747,6 +3747,16 @@ fn probePixel(
 // Camera
 // ============================================================================
 
+fn probeInBounds(camera: Camera, x: u32, y: u32) !void {
+    if (x >= camera.image_width or y >= camera.image_height) {
+        std.debug.print(
+            "Error: probe coordinate ({d}, {d}) is out of range; image is {d}x{d} pixels (valid x < {d}, y < {d})\n",
+            .{ x, y, camera.image_width, camera.image_height, camera.image_width, camera.image_height },
+        );
+        return error.ProbeOutOfBounds;
+    }
+}
+
 const Camera = struct {
     image_width: u32,
     image_height: u32,
@@ -5013,6 +5023,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // A probe answers a question about a handful of paths, so it prints and
         // stops rather than leaving a half-written image behind.
         var probe_prng = std.Random.DefaultPrng.init(42);
+        try probeInBounds(camera, p[0], p[1]);
         try probePixel(allocator, io, render_ctx, camera, p[0], p[1], samples_per_pixel, args.probe_format, probe_prng.random());
         return;
     }
@@ -5487,6 +5498,24 @@ test "glass takes its side from the surface, not from an interpolated normal" {
     const reflection_fraction = @as(f64, @floatFromInt(reflected)) / @as(f64, @floatFromInt(trials));
     try std.testing.expect(reflection_fraction > 0.02);
     try std.testing.expect(reflection_fraction < 0.07);
+}
+
+test "probe coordinates are checked against camera image bounds" {
+    const camera = Camera.init(
+        Point3{ 0, 0, 0 },
+        Point3{ 0, 0, -1 },
+        Vec3{ 0, 1, 0 },
+        40.0,
+        16.0 / 9.0,
+        100,
+        0.0,
+        10.0,
+    );
+
+    try probeInBounds(camera, 0, 0);
+    try probeInBounds(camera, 99, camera.image_height - 1);
+    try std.testing.expectError(error.ProbeOutOfBounds, probeInBounds(camera, 100, 0));
+    try std.testing.expectError(error.ProbeOutOfBounds, probeInBounds(camera, 0, camera.image_height));
 }
 
 test "probe totals and JSON serialization use representative in-memory stats" {
