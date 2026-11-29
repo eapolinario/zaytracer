@@ -28,16 +28,18 @@ from PIL import Image
 def local_noise(img: Image.Image) -> float:
     """Mean absolute neighbour difference, on a 0-255 scale."""
     w, h = img.size
-    if w < 2 or h < 2:
-        return 0.0
     px = img.load()
     total = 0
     count = 0
-    for y in range(h - 1):
-        for x in range(w - 1):
+    for y in range(h):
+        for x in range(w):
             r, g, b = px[x, y]
-            for nx, ny in ((x + 1, y), (x, y + 1)):
-                r2, g2, b2 = px[nx, ny]
+            if x + 1 < w:
+                r2, g2, b2 = px[x + 1, y]
+                total += abs(r - r2) + abs(g - g2) + abs(b - b2)
+                count += 3
+            if y + 1 < h:
+                r2, g2, b2 = px[x, y + 1]
                 total += abs(r - r2) + abs(g - g2) + abs(b - b2)
                 count += 3
     return total / count if count else 0.0
@@ -54,6 +56,8 @@ def mean_rgb(img: Image.Image) -> tuple[float, float, float]:
             acc[1] += p[1]
             acc[2] += p[2]
     n = w * h
+    if n == 0:
+        return (0.0, 0.0, 0.0)
     return (acc[0] / n, acc[1] / n, acc[2] / n)
 
 
@@ -73,7 +77,10 @@ def red_fraction(img: Image.Image) -> tuple[float, float]:
             if r > g + 12 and r > b + 12:
                 hit += 1
                 total += r
-    return (hit / (w * h), (total / hit) if hit else 0.0)
+    n = w * h
+    if n == 0:
+        return (0.0, 0.0)
+    return (hit / n, (total / hit) if hit else 0.0)
 
 
 def main() -> int:
@@ -92,8 +99,23 @@ def main() -> int:
     print(f"{args.image}: {img.size[0]}x{img.size[1]}")
 
     if args.stats_grid:
-        cols, rows = (int(v) for v in args.stats_grid.lower().split("x"))
+        dimensions = args.stats_grid.lower().split("x")
+        if len(dimensions) != 2:
+            ap.error("--stats-grid needs CxR")
+        try:
+            cols, rows = (int(v) for v in dimensions)
+        except ValueError:
+            ap.error("--stats-grid needs CxR with integer dimensions")
+        if cols <= 0 or rows <= 0:
+            ap.error("--stats-grid dimensions must be positive")
+
         w, h = img.size
+        if cols > w or rows > h:
+            ap.error(
+                f"--stats-grid dimensions exceed image size: "
+                f"{cols}x{rows} for {w}x{h}"
+            )
+
         print(f"{'cell':>8}  {'mean rgb':>21}  {'noise':>7}")
         for r in range(rows):
             for c in range(cols):

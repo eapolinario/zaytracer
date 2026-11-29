@@ -246,7 +246,7 @@ separate simplified one, so what they report is what the render did.
 | --- | --- |
 | `normals` | What is the shading normal of the first surface seen? |
 | `geometric-normals` | What normal does that triangle actually have? |
-| `normal-flip` | Where do the two disagree about which side a ray arrived on? Red is glass, where it inverts the index of refraction. |
+| `normal-flip` | Where do the shading and geometric normals disagree about which side a ray arrived on? Red emphasizes dielectric hits. |
 | `bounces` | How long are the paths? Black through blue to red. |
 | `termination` | How do paths end? Red hit the depth ceiling, green was Russian roulette, blue left the scene. |
 | `material` | What is the camera actually looking at? Glass blue, metal yellow, matte grey, emitters white. |
@@ -263,7 +263,7 @@ than pictures.
 
 `--probe=<x>,<y>` stops before rendering and prints the paths through a single
 pixel: every surface each one touched, whether glass transmitted or reflected,
-how far the shading normal had been bent from the surface, and how the path
+how the shading normal compared with the geometric normal, and how the path
 ended. Paths far brighter than the pixel's running mean are flagged and printed
 however late they occur, since finding a firefly is usually the point.
 
@@ -285,10 +285,13 @@ mean L=0.3263  max L=25.1404  peak/mean=77.0x  relative deviation=5.88
 ```
 
 `n.ng` is the cosine between the shading normal and the triangle's own normal:
-`1.000` is a flat-shaded hit, and anything much below it means light is being
-bent about a normal the surface does not have. The sample count comes from
-`-Dsamples`; full traces stop after the first twelve so the output stays
-readable.
+it measures normal disagreement, not the normal dielectric scattering used.
+Dielectric rays always use the geometric normal for Fresnel and refraction;
+`n.ng == 1.000` means the two normals agree (as on a flat-shaded hit), while a
+lower value means they disagree. The `entering` field uses the triangle's
+geometric side, and `NORMAL FLIP` separately flags when the shading side differed.
+The sample count comes from `-Dsamples`; full traces stop after the first twelve
+so the output stays readable.
 
 The termination tallies are worth reading closely. A path ended by roulette
 brings back only what the surface it died on contributed locally, and a

@@ -244,9 +244,8 @@ const BentRay = struct {
 /// choice; otherwise Schlick's approximation decides, and the caller's random
 /// draw picks one path rather than tracing both.
 ///
-/// Separate from `Material.scatter` because it gets called twice there: once
-/// about the shading normal, and again about the triangle's own normal when the
-/// first answer turns out to be geometrically impossible.
+/// The supplied normal is selected before this call, so the Fresnel decision
+/// is made once and is never repeated with a different surface normal.
 fn bendRay(unit_direction: Vec3, n: Vec3, etai_over_etat: f64, rng: std.Random) BentRay {
     const cos_theta = @min(dot(neg(unit_direction), n), 1.0);
     const sin_theta = @sqrt(@max(1.0 - cos_theta * cos_theta, 0.0));
@@ -375,27 +374,15 @@ const Material = struct {
                 // dielectric is made of.
                 const ri = if (rec.geometric_front_face) (1.0 / self.refraction_index) else self.refraction_index;
 
+                // The triangle's own normal is the physical surface. Choose it
+                // before Fresnel so reflection, refraction, and total internal
+                // reflection all use one normal and make exactly one random draw.
+                // Re-running Fresnel after rejecting a shading-normal result
+                // would reweight reflections and bias paths toward transmission.
                 const unit_direction = unitVector(ray_in.direction);
-                const bent = bendRay(unit_direction, rec.normal, ri, rng);
+                const bent = bendRay(unit_direction, rec.geometric_normal, ri, rng);
 
-                // Refraction has to leave through the far side of the surface
-                // and reflection has to stay on the near side. Bending light
-                // about an interpolated normal guarantees neither, and a
-                // direction on the wrong side puts the ray back inside the
-                // solid it just left, where it re-hits the same triangle at the
-                // shadow-acne epsilon and wanders off carrying noise.
-                //
-                // `geometric_normal` faces the incoming ray, so a reflection
-                // must have a positive component along it and a refraction a
-                // negative one. The triangle's own normal is both the arbiter
-                // and the fallback: it is the one normal the surface has.
-                const side = dot(bent.direction, rec.geometric_normal);
-                const consistent = if (bent.transmitted) side < 0 else side > 0;
-
-                scattered.* = Ray.init(rec.point, if (consistent)
-                    bent.direction
-                else
-                    bendRay(unit_direction, rec.geometric_normal, ri, rng).direction);
+                scattered.* = Ray.init(rec.point, bent.direction);
                 return true;
             },
             .diffuse_light => {
@@ -2935,11 +2922,14 @@ const TraceEntry = struct {
     material: MaterialType,
     /// Which side the shading normal says the ray arrived on.
     front_face: bool,
-    /// Which side the triangle itself says. When these differ, a dielectric has
-    /// just used the wrong index of refraction.
+    /// Which side the triangle itself says. When these differ, the shading
+    /// normal disagrees with the surface; dielectric scattering does not use
+    /// the shading side.
     geometric_front_face: bool,
-    /// How far the shading normal has been bent away from the surface, as the
-    /// cosine between the two. 1.0 is a flat-shaded hit.
+    /// Agreement between the shading and geometric normals, as their cosine.
+    /// 1.0 is a flat-shaded or otherwise agreeing hit; lower values are only a
+    /// normal-disagreement diagnostic, not evidence that dielectric scattering
+    /// used the shading normal.
     normal_agreement: f64,
     /// Whether the scattered ray crossed to the far side of the surface. For
     /// glass this separates transmission from reflection, and it is measured
@@ -2981,12 +2971,11 @@ const PathStats = struct {
     /// Hits where the interpolated shading normal and the triangle's own normal
     /// disagreed about which side of the surface the ray arrived on.
     ///
-    /// On a dielectric this picks the wrong index of refraction -- 1.5 for a
-    /// ray entering glass instead of 1/1.5 -- which usually forces a spurious
-    /// total internal reflection.
+    /// This is a diagnostic for disagreement between the two normals. Current
+    /// dielectric scattering uses the geometric side and does not derive IOR
+    /// from this shading-normal result.
     normal_flips: u32 = 0,
-    /// Of those, how many were on a dielectric, where it actually changes the
-    /// physics rather than just tilting a diffuse shading term.
+    /// Of those, how many were on a dielectric surface.
     dielectric_normal_flips: u32 = 0,
 
     /// Details of the first surface the camera ray met, for the views that ask
@@ -3044,8 +3033,8 @@ const DebugView = enum {
     /// shows how far interpolation is bending the surface.
     geometric_normals,
     /// Red where a hit had the two normals disagreeing about which side the ray
-    /// came from, brightest where it happened on glass. This is the wrong-IOR
-    /// condition, and the one to look at first for speckled dielectrics.
+    /// came from, brightest where it happened on glass. It diagnoses normal
+    /// disagreement rather than claiming the current dielectric path used it.
     normal_flip,
     /// How many surfaces the path touched, black through blue to red, saturating
     /// at `max_depth`.
@@ -3103,7 +3092,7 @@ fn heatColor(t: f64) Color {
     const x = std.math.clamp(t, 0.0, 1.0);
     return Color{
         std.math.clamp(2.0 * x - 0.8, 0.0, 1.0),
-        std.math.clamp(1.4 * x, 0.0, 1.0) * std.math.clamp(2.0 - 2.0 * x, 0.0, 1.0) + std.math.clamp(3.0 * x - 2.0, 0.0, 1.0),
+        std.math.clamp(1.4 * x, 0.0, 1.0) * std.math.clamp(2.0 - 2.0 * x, 0.0, 1.0),
         std.math.clamp(1.5 - 3.0 * x, 0.0, 1.0) * std.math.clamp(4.0 * x, 0.0, 1.0),
     };
 }
@@ -3245,8 +3234,8 @@ fn renderPixel(
 /// The views show where a problem is; this shows what the renderer did there.
 /// It answers, for a single pixel, the questions the images can only hint at:
 /// whether a bright sample came from the lamp or from the floor, whether glass
-/// transmitted or reflected, and whether the shading normal was still pointing
-/// the same way as the surface underneath it.
+/// transmitted or reflected, and how the shading normal agreed with the
+/// geometric surface underneath it.
 ///
 /// Paths are printed in full up to `verbose_samples`, because a wall of them
 /// stops being readable; the rest are still traced, so the summary at the end
@@ -3321,13 +3310,13 @@ fn probePixel(
                 "reflected";
 
             // A flip means the shading normal and the triangle disagreed about
-            // which side the ray came from, so the dielectric branch above ran
-            // with the reciprocal of the index of refraction it needed.
+            // which side the ray came from. The probe reports the geometric side
+            // above because that is the side dielectric scattering actually uses.
             const flag = if (e.front_face != e.geometric_front_face) "  <-- NORMAL FLIP" else "";
 
             std.debug.print(
                 "      [{d:>2}] {s:<13} t={d:>8.4} {s:<9} entering={:<5} n.ng={d:>6.3}{s}\n",
-                .{ i, @tagName(e.material), e.t, kind, e.front_face, e.normal_agreement, flag },
+                .{ i, @tagName(e.material), e.t, kind, e.geometric_front_face, e.normal_agreement, flag },
             );
         }
     }
@@ -4156,7 +4145,7 @@ fn printDebugViews() void {
         \\  off                Ordinary render (default)
         \\  normals            Shading normal of the first surface hit
         \\  geometric-normals  The triangle's own normal, for comparison
-        \\  normal-flip        Red where the two disagree on glass: wrong IOR
+        \\  normal-flip        Red where the shading and geometric normals disagree
         \\  bounces            Path length, black through blue to red
         \\  termination        Red depth-exhausted, green roulette, blue escaped
         \\  material           Glass blue, metal yellow, matte grey, lights white
@@ -4899,17 +4888,18 @@ test "glass takes its side from the surface, not from an interpolated normal" {
     try std.testing.expect(rec.geometric_front_face);
     try std.testing.expect(!rec.front_face);
 
-    // Believing the shading normal here refracts with 1.5 instead of 1/1.5,
-    // which puts sin(theta) past the critical angle and reflects every ray. The
-    // reflection is about a normal tilted 53 degrees off the surface, so it does
-    // not even bounce back: it sets off at a grazing 74 degrees from straight
-    // through, skimming into the glass it was supposed to bounce off.
+    // The old implementation made a Fresnel decision about the tilted shading
+    // normal, then could reject that answer and make a second Fresnel decision
+    // about the geometric normal. The two decisions multiplied their reflection
+    // probabilities and made this nearly-lossless transition reflect only 0.2%
+    // of the time instead of the normal-incidence 4% Fresnel result.
     var prng = std.Random.DefaultPrng.init(7);
     const rng = prng.random();
 
     const straight_through = neg(rec.geometric_normal);
     var passed_through: u32 = 0;
-    const trials = 200;
+    var reflected: u32 = 0;
+    const trials = 4096;
     for (0..trials) |_| {
         var scattered: Ray = undefined;
         var attenuation: Color = undefined;
@@ -4918,16 +4908,28 @@ test "glass takes its side from the surface, not from an interpolated normal" {
         // Within 45 degrees of undeviated. The wrong-normal answer sits at 74
         // degrees, so there is no overlap to argue about.
         if (dot(unitVector(scattered.direction), straight_through) > 0.7) passed_through += 1;
+        if (dot(unitVector(scattered.direction), rec.geometric_normal) > 0.7) reflected += 1;
     }
 
     try std.testing.expect(passed_through > trials * 9 / 10);
+
+    // At normal incidence Schlick reflectance is about 4% for IOR 1.5.
+    // Tight enough to catch a second Fresnel draw, but loose enough for random
+    // variation over 4096 trials.
+    const reflection_fraction = @as(f64, @floatFromInt(reflected)) / @as(f64, @floatFromInt(trials));
+    try std.testing.expect(reflection_fraction > 0.02);
+    try std.testing.expect(reflection_fraction < 0.07);
+}
+
+test "heatColor saturates at the red endpoint" {
+    try std.testing.expectEqual(Color{ 0, 0, 0 }, heatColor(0.0));
+    try std.testing.expectEqual(Color{ 1, 0, 0 }, heatColor(1.0));
 }
 
 test "bendRay reports transmission that matches the side it sent the ray to" {
-    // The fallback in the dielectric branch rests on this: it compares
-    // `transmitted` against the side of the geometric surface the direction
-    // landed on, and that comparison only means anything if the two agree when
-    // the normal is honest.
+    // The dielectric branch uses the geometric normal for the whole decision;
+    // this sweep checks that the `transmitted` flag agrees with the side of the
+    // geometric surface the resulting direction landed on.
     var prng = std.Random.DefaultPrng.init(11);
     const rng = prng.random();
 
