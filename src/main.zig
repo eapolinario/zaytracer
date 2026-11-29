@@ -4953,6 +4953,169 @@ test "bendRay reports transmission that matches the side it sent the ray to" {
     }
 }
 
+test "dielectric enters and exits across the geometric far side" {
+    const glass = Material.dielectric(1.5);
+    const sphere = Sphere.init(Point3{ 0, 0, 0 }, 1.0, glass);
+
+    var enter_rec: HitRecord = undefined;
+    try std.testing.expect(sphere.hit(
+        Ray.init(Point3{ 0, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Interval{ .min = 0.001, .max = 100 },
+        &enter_rec,
+    ));
+    try std.testing.expect(enter_rec.geometric_front_face);
+
+    var exit_rec: HitRecord = undefined;
+    try std.testing.expect(sphere.hit(
+        Ray.init(Point3{ 0, 0, -1 }, Vec3{ 0, 0, 1 }),
+        Interval{ .min = 0.001, .max = 100 },
+        &exit_rec,
+    ));
+    try std.testing.expect(!exit_rec.geometric_front_face);
+
+    var prng = std.Random.DefaultPrng.init(19);
+    const rng = prng.random();
+
+    var entered_through: u32 = 0;
+    var exited_through: u32 = 0;
+    var entering_reflections: u32 = 0;
+    var exiting_reflections: u32 = 0;
+    for (0..1024) |_| {
+        var entering_scattered: Ray = undefined;
+        var entering_attenuation: Color = undefined;
+        try std.testing.expect(glass.scatter(
+            Ray.init(Point3{ 0, 0, -3 }, Vec3{ 0, 0, 1 }),
+            enter_rec,
+            &entering_attenuation,
+            &entering_scattered,
+            rng,
+        ));
+
+        const entering_normal_side = dot(entering_scattered.direction, enter_rec.geometric_normal);
+        if (entering_normal_side < 0) {
+            entered_through += 1;
+        } else {
+            entering_reflections += 1;
+            try std.testing.expect(entering_normal_side > 0.999);
+        }
+
+        var exiting_scattered: Ray = undefined;
+        var exiting_attenuation: Color = undefined;
+        try std.testing.expect(glass.scatter(
+            Ray.init(Point3{ 0, 0, -1 }, Vec3{ 0, 0, 1 }),
+            exit_rec,
+            &exiting_attenuation,
+            &exiting_scattered,
+            rng,
+        ));
+
+        const exiting_normal_side = dot(exiting_scattered.direction, exit_rec.geometric_normal);
+        if (exiting_normal_side < 0) {
+            exited_through += 1;
+            try std.testing.expect(exiting_normal_side < -0.999);
+        } else {
+            exiting_reflections += 1;
+            try std.testing.expect(exiting_normal_side > 0.999);
+        }
+    }
+
+    try std.testing.expect(entered_through > 0);
+    try std.testing.expect(exited_through > 0);
+    try std.testing.expect(entering_reflections > 0);
+    try std.testing.expect(exiting_reflections > 0);
+}
+
+test "dielectric reflection stays on the geometric near side" {
+    const n = Vec3{ 0, 1, 0 };
+    const incoming = unitVector(Vec3{ 0.25, -1, 0 });
+
+    var prng = std.Random.DefaultPrng.init(23);
+    const rng = prng.random();
+
+    var reflection_count: u32 = 0;
+    for (0..256) |_| {
+        const bent = bendRay(incoming, n, 1.0 / 1.5, rng);
+        if (!bent.transmitted) {
+            reflection_count += 1;
+            try std.testing.expect(dot(bent.direction, n) > 0.0);
+            try std.testing.expect(dot(bent.direction, incoming) < 0.0);
+        }
+    }
+    try std.testing.expect(reflection_count > 0);
+}
+
+test "dielectric exiting ray at grazing incidence has total internal reflection" {
+    const n = Vec3{ 0, -1, 0 };
+    const incoming = unitVector(Vec3{ 0.9, 0.435, 0 });
+
+    var prng = std.Random.DefaultPrng.init(29);
+    const rng = prng.random();
+
+    for (0..128) |_| {
+        const bent = bendRay(incoming, n, 1.5, rng);
+        try std.testing.expect(!bent.transmitted);
+        try std.testing.expect(dot(bent.direction, n) > 0.0);
+
+        const cos_refl = dot(unitVector(bent.direction), n);
+        try std.testing.expect(cos_refl > 0.0);
+    }
+}
+
+test "entering and exiting dielectric ratios are reciprocal" {
+    const ior: f64 = 1.5;
+    const entering = 1.0 / ior;
+    const exiting = ior;
+
+    try std.testing.expectApproxEqAbs(entering * exiting, 1.0, 1e-12);
+
+    const incident = unitVector(Vec3{ 0.35, -1, 0 });
+    const n = Vec3{ 0, 1, 0 };
+    const transmitted = refract(incident, n, entering);
+
+    try std.testing.expectApproxEqAbs(transmitted[0], incident[0] * entering, 1e-12);
+    try std.testing.expect(transmitted[1] < 0.0);
+
+    const recovered = refract(transmitted, n, exiting);
+    try std.testing.expectApproxEqAbs(recovered[0], incident[0], 1e-12);
+    try std.testing.expectApproxEqAbs(recovered[1], incident[1], 1e-12);
+}
+
+test "wider and dimmer studio panels preserve total emitted power" {
+    const reach = 6.0;
+    const base_options = StudioOptions{};
+    const wide_options = StudioOptions{
+        .panel_scale = 1.10,
+        .emission = Color{ 6.5, 6.25, 6.0 },
+    };
+
+    const base_side = reach * base_options.panel_scale;
+    const wide_side = reach * wide_options.panel_scale;
+    try std.testing.expectApproxEqAbs(wide_side, 2.0 * base_side, 1e-12);
+
+    const base_corner = Point3{ -base_side / 2.0, 5.0, -base_side / 2.0 };
+    const wide_corner = Point3{ -wide_side / 2.0, 5.0, -wide_side / 2.0 };
+    const base_u = Vec3{ base_side, 0, 0 };
+    const base_v = Vec3{ 0, 0, base_side };
+    const wide_u = Vec3{ wide_side, 0, 0 };
+    const wide_v = Vec3{ 0, 0, wide_side };
+
+    const base = Light.quadLight(base_corner, base_u, base_v, base_options.emission);
+    const wide = Light.quadLight(wide_corner, wide_u, wide_v, wide_options.emission);
+
+    try std.testing.expectApproxEqAbs(wide.area(), 4.0 * base.area(), 1e-12);
+    try std.testing.expectApproxEqAbs(wide.position[0], base.position[0], 1e-12);
+    try std.testing.expectApproxEqAbs(wide.position[1], base.position[1], 1e-12);
+    try std.testing.expectApproxEqAbs(wide.position[2], base.position[2], 1e-12);
+
+    try std.testing.expectApproxEqAbs(wide.emission[0], base.emission[0] / 4.0, 1e-12);
+    try std.testing.expectApproxEqAbs(wide.emission[1], base.emission[1] / 4.0, 1e-12);
+    try std.testing.expectApproxEqAbs(wide.emission[2], base.emission[2] / 4.0, 1e-12);
+    try std.testing.expectApproxEqAbs(wide.power, base.power, 1e-12);
+
+    // The normalized hue is unchanged: only area and the radiance scale change.
+    try std.testing.expectEqual(base.intensity, wide.intensity);
+}
+
 test "an area light is sampled from its front face and through nothing solid" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(5);
