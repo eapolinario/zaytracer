@@ -127,23 +127,55 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(output.size, (2, 2))
             self.assertEqual(output.mode, "RGB")
 
-    def test_crop_rejects_malformed_or_reversed_coordinates(self) -> None:
+    def test_crop_rejects_malformed_coordinates(self) -> None:
         source = Image.new("RGB", (2, 2))
         image_path = self.tmp / "render.png"
         source.save(image_path)
 
-        for crop in ("1,2", "1,x,2,2", "2,2,1,1"):
+        for crop in ("1,2", "1,x,2,2"):
             with self.subTest(crop=crop):
                 _, stderr = self.run_main_error(image_path, "--crop", crop)
                 self.assertIn("--crop", stderr)
+
+    def test_negative_crop_coordinates_are_rejected(self) -> None:
+        source = Image.new("RGB", (2, 2))
+        image_path = self.tmp / "render.png"
+        source.save(image_path)
+
+        for crop in ("-1,0,2,2", "0,-1,2,2"):
+            with self.subTest(crop=crop):
+                _, stderr = self.run_main_error(image_path, "--crop", crop)
+                self.assertIn("non-negative", stderr)
+
+    def test_out_of_bounds_crop_coordinates_are_rejected(self) -> None:
+        source = Image.new("RGB", (2, 2))
+        image_path = self.tmp / "render.png"
+        source.save(image_path)
+
+        for crop in ("0,0,3,2", "0,0,2,3"):
+            with self.subTest(crop=crop):
+                _, stderr = self.run_main_error(image_path, "--crop", crop)
+                self.assertIn("image size", stderr)
+
+    def test_reversed_crop_coordinates_are_rejected(self) -> None:
+        source = Image.new("RGB", (2, 2))
+        image_path = self.tmp / "render.png"
+        source.save(image_path)
+
+        for crop in ("2,0,1,2", "0,2,2,1"):
+            with self.subTest(crop=crop):
+                _, stderr = self.run_main_error(image_path, "--crop", crop)
+                self.assertIn("x0 < x1 and y0 < y1", stderr)
 
     def test_empty_crop_is_rejected(self) -> None:
         source = Image.new("RGB", (2, 2))
         image_path = self.tmp / "render.png"
         source.save(image_path)
 
-        _, stderr = self.run_main_error(image_path, "--crop", "1,1,1,1")
-        self.assertIn("empty region", stderr)
+        for crop in ("1,1,1,1", "1,0,1,2", "0,1,2,1"):
+            with self.subTest(crop=crop):
+                _, stderr = self.run_main_error(image_path, "--crop", crop)
+                self.assertIn("x0 < x1 and y0 < y1", stderr)
 
     def test_valid_stats_grids(self) -> None:
         source = Image.new("RGB", (2, 2))
