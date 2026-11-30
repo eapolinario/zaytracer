@@ -607,6 +607,67 @@ const Ray = struct {
     }
 };
 
+/// Four ray lanes stored separately by component so vector operations can
+/// process every active lane at once. `active_mask` is the source of truth:
+/// lanes whose bit is clear have escaped, exhausted, or been terminated and
+/// must not participate in further intersection work.
+const Vec3Packet4 = struct {
+    x: @Vector(4, f64),
+    y: @Vector(4, f64),
+    z: @Vector(4, f64),
+
+    fn fromRays(rays: [4]Ray, getter: enum { origin, direction }) Vec3Packet4 {
+        var packet = Vec3Packet4{
+            .x = undefined,
+            .y = undefined,
+            .z = undefined,
+        };
+        inline for (0..4) |lane| {
+            const value = if (getter == .origin) rays[lane].origin else rays[lane].direction;
+            packet.x[lane] = value[0];
+            packet.y[lane] = value[1];
+            packet.z[lane] = value[2];
+        }
+        return packet;
+    }
+};
+
+const RayPacket4 = struct {
+    origin: Vec3Packet4,
+    direction: Vec3Packet4,
+    active_mask: u32,
+
+    fn init(rays: [4]Ray) RayPacket4 {
+        return .{
+            .origin = Vec3Packet4.fromRays(rays, .origin),
+            .direction = Vec3Packet4.fromRays(rays, .direction),
+            .active_mask = 0b1111,
+        };
+    }
+
+    fn getLane(self: RayPacket4, index: usize) Ray {
+        const ox: [4]f64 = @as([4]f64, self.origin.x);
+        const oy: [4]f64 = @as([4]f64, self.origin.y);
+        const oz: [4]f64 = @as([4]f64, self.origin.z);
+        const dx: [4]f64 = @as([4]f64, self.direction.x);
+        const dy: [4]f64 = @as([4]f64, self.direction.y);
+        const dz: [4]f64 = @as([4]f64, self.direction.z);
+        return Ray.init(
+            Vec3{ ox[index], oy[index], oz[index] },
+            Vec3{ dx[index], dy[index], dz[index] },
+        );
+    }
+
+    fn isLaneActive(self: RayPacket4, index: usize) bool {
+        return (self.active_mask & (@as(u32, 1) << @intCast(index))) != 0;
+    }
+};
+
+const HitPacket4 = struct {
+    records: [4]HitRecord,
+    hit_mask: u32,
+};
+
 // ============================================================================
 // Interval
 // ============================================================================
@@ -716,6 +777,65 @@ const AABB = struct {
         }
 
         return true;
+    }
+
+    /// Test one AABB against four rays. Lane masks are kept active separately,
+    /// so BVH traversal can leave holes instead of compacting or renumbering the
+    /// packet. This is the lane-mask primitive used by BVH packet traversal.
+    pub fn hitPacket4(
+        self: AABB,
+        packet: RayPacket4,
+        ray_t: [4]Interval,
+        active_mask: u32,
+    ) u32 {
+        const ones = @as(@Vector(4, f64), @splat(1.0));
+        var t_min = @Vector(4, f64){ ray_t[0].min, ray_t[1].min, ray_t[2].min, ray_t[3].min };
+        var t_max = @Vector(4, f64){ ray_t[0].max, ray_t[1].max, ray_t[2].max, ray_t[3].max };
+
+        inline for (0..3) |axis_idx| {
+            const ax = self.axis(axis_idx);
+            const origin = switch (axis_idx) {
+                0 => packet.origin.x,
+                1 => packet.origin.y,
+                2 => packet.origin.z,
+                else => unreachable,
+            };
+            const direction = switch (axis_idx) {
+                0 => packet.direction.x,
+                1 => packet.direction.y,
+                2 => packet.direction.z,
+                else => unreachable,
+            };
+
+            const zeros = @as(@Vector(4, f64), @splat(0.0));
+            const dir_zero = direction == zeros;
+            const outside = dir_zero & ((origin < @as(@Vector(4, f64), @splat(ax.min))) | (origin > @as(@Vector(4, f64), @splat(ax.max))));
+
+            t_min = @select(f64, outside, @as(@Vector(4, f64), @splat(std.math.inf(f64))), t_min);
+            t_max = @select(f64, outside, @as(@Vector(4, f64), @splat(-std.math.inf(f64))), t_max);
+
+            const safe_direction = @select(f64, dir_zero, ones, direction);
+            const inv_d = ones / safe_direction;
+            var t0 = (@as(@Vector(4, f64), @splat(ax.min)) - origin) * inv_d;
+            var t1 = (@as(@Vector(4, f64), @splat(ax.max)) - origin) * inv_d;
+
+            t0 = @select(f64, dir_zero, t_min, t0);
+            t1 = @select(f64, dir_zero, t_max, t1);
+
+            const negative = direction < zeros;
+
+            t_min = @max(t_min, @select(f64, negative, t1, t0));
+            t_max = @min(t_max, @select(f64, negative, t0, t1));
+        }
+
+        var result: u32 = 0;
+        inline for (0..4) |lane| {
+            const active = (active_mask & (@as(u32, 1) << @intCast(lane))) != 0;
+            if (active and t_max[lane] > t_min[lane]) {
+                result |= @as(u32, 1) << @intCast(lane);
+            }
+        }
+        return result;
     }
 
     pub fn longestAxis(self: AABB) usize {
@@ -1079,6 +1199,22 @@ const BVH = struct {
         return hitNode(self, 0, ray, ray_t, rec);
     }
 
+    /// Intersect four rays together. Lanes retain their own nearest distance
+    /// and HitRecord, while the shared BVH nodes are tested with vectorized
+    /// AABB slabs. The returned mask marks the lanes that actually hit.
+    pub fn hitPacket4(self: BVH, packet: RayPacket4, ray_t: Interval) HitPacket4 {
+        var records: [4]HitRecord = undefined;
+        var ray_intervals: [4]Interval = undefined;
+        for (0..4) |lane| {
+            ray_intervals[lane] = ray_t;
+        }
+
+        if (self.nodes.len == 0) {
+            return .{ .records = records, .hit_mask = 0 };
+        }
+        return hitNodePacket4(self, 0, packet, ray_intervals, packet.active_mask, &records);
+    }
+
     fn hitNode(self: BVH, node_idx: u32, ray: Ray, ray_t: Interval, rec: *HitRecord) bool {
         const node = self.nodes[node_idx];
 
@@ -1120,6 +1256,72 @@ const BVH = struct {
 
             return false;
         }
+    }
+
+    fn hitNodePacket4(
+        self: BVH,
+        node_idx: u32,
+        packet: RayPacket4,
+        ray_t: [4]Interval,
+        active_mask: u32,
+        records: *[4]HitRecord,
+    ) HitPacket4 {
+        const node = self.nodes[node_idx];
+        const node_mask = node.bbox.hitPacket4(packet, ray_t, active_mask);
+        if (node_mask == 0) {
+            return .{ .records = records.*, .hit_mask = 0 };
+        }
+
+        if (node.is_leaf) {
+            var hit_mask: u32 = 0;
+            for (0..4) |lane| {
+                if ((node_mask & (@as(u32, 1) << @intCast(lane))) == 0) continue;
+
+                const ray = packet.getLane(lane);
+                var closest_so_far = ray_t[lane].max;
+                var temp_rec: HitRecord = undefined;
+                var lane_hit = false;
+
+                var i = node.left;
+                while (i < node.right) : (i += 1) {
+                    if (self.primitives[i].hit(ray, Interval{ .min = ray_t[lane].min, .max = closest_so_far }, &temp_rec)) {
+                        lane_hit = true;
+                        closest_so_far = temp_rec.t;
+                        records[lane] = temp_rec;
+                    }
+                }
+
+                if (lane_hit) {
+                    hit_mask |= @as(u32, 1) << @intCast(lane);
+                }
+            }
+            return .{ .records = records.*, .hit_mask = hit_mask };
+        }
+
+        const left = hitNodePacket4(self, node.left, packet, ray_t, node_mask, records);
+
+        var right_ray_t = ray_t;
+        for (0..4) |lane| {
+            if ((left.hit_mask & (@as(u32, 1) << @intCast(lane))) != 0) {
+                right_ray_t[lane].max = left.records[lane].t;
+            }
+        }
+
+        const right = hitNodePacket4(self, node.right, packet, right_ray_t, node_mask, records);
+
+        var final_records = records.*;
+        var hit_mask: u32 = left.hit_mask;
+        for (0..4) |lane| {
+            if ((right.hit_mask & (@as(u32, 1) << @intCast(lane))) != 0) {
+                final_records[lane] = right.records[lane];
+                hit_mask |= @as(u32, 1) << @intCast(lane);
+            } else if ((left.hit_mask & (@as(u32, 1) << @intCast(lane))) != 0) {
+                final_records[lane] = left.records[lane];
+            }
+        }
+
+        records.* = final_records;
+        return .{ .records = final_records, .hit_mask = hit_mask };
     }
 };
 
@@ -3054,6 +3256,159 @@ fn rayColorInner(
     return ctx.background.sample(ray.direction);
 }
 
+/// Process a surface already found by a packet traversal. This is the scalar
+/// continuation of a lane after its primary hit was discovered in the packet
+/// path; subsequent bounces still return to `rayColorInner` until a packet
+/// packet stage is added for the full path.
+fn rayColorFromHit(
+    ctx: RenderContext,
+    ray: Ray,
+    rec: HitRecord,
+    depth: i32,
+    rng: std.Random,
+    count_emission: bool,
+    throughput: Color,
+    stats: ?*PathStats,
+) Color {
+    var scattered: Ray = undefined;
+    var attenuation: Color = undefined;
+
+    if (stats) |s| s.record(rec, ctx.max_depth - depth);
+
+    const emitted = if (count_emission) rec.material.emitted(rec.front_face) else Color{ 0, 0, 0 };
+
+    var direct = Color{ 0, 0, 0 };
+    var caustics_contribution = Color{ 0, 0, 0 };
+
+    if (rec.material.material_type == .lambertian) {
+        for (ctx.lights) |light| {
+            direct = add(direct, light.sampleDirect(
+                ctx.world,
+                rec.point,
+                rec.normal,
+                rec.material.albedo,
+                rng,
+            ));
+        }
+
+        if (ctx.photon_map) |map| {
+            caustics_contribution = map.estimateRadiance(
+                rec.point,
+                rec.normal,
+                rec.material.albedo,
+                caustic_gather_radius,
+            );
+        }
+    }
+
+    const local = add(add(emitted, direct), caustics_contribution);
+
+    if (rec.material.material_type == .dielectric) {
+        const unit_direction = unitVector(ray.direction);
+        const ri = if (rec.geometric_front_face)
+            (1.0 / rec.material.refraction_index)
+        else
+            rec.material.refraction_index;
+        const split = splitAtDielectric(unit_direction, rec.geometric_normal, ri);
+
+        const bounce_counts_emission = if (ctx.photon_map == null)
+            true
+        else
+            count_emission;
+
+        var result = Color{ 0, 0, 0 };
+
+        if (split.reflectance > 0.0) {
+            if (stats) |s| s.recordScatter(rec, Ray.init(rec.point, split.reflected.direction), split.reflectance);
+            result = add(result, traceDielectricBranch(
+                ctx,
+                Ray.init(rec.point, split.reflected.direction),
+                depth,
+                rng,
+                bounce_counts_emission,
+                throughput,
+                split.reflectance,
+                stats,
+            ));
+        }
+
+        if (split.transmittance > 0.0) {
+            if (stats) |s| s.recordScatter(rec, Ray.init(rec.point, split.transmitted.direction), split.transmittance);
+            result = add(result, traceDielectricBranch(
+                ctx,
+                Ray.init(rec.point, split.transmitted.direction),
+                depth,
+                rng,
+                bounce_counts_emission,
+                throughput,
+                split.transmittance,
+                stats,
+            ));
+        }
+
+        return add(local, result);
+    }
+
+    if (rec.material.scatter(ray, rec, &attenuation, &scattered, rng)) {
+        if (stats) |s| s.recordScatter(rec, scattered, 1.0);
+        const bounce_counts_emission = if (!isSpecular(rec.material.material_type))
+            false
+        else if (ctx.photon_map == null)
+            true
+        else
+            count_emission;
+
+        var carried = mulVec(throughput, attenuation);
+        var compensated = attenuation;
+
+        if (ctx.max_depth - depth >= roulette_min_bounces) {
+            const survival = @min(@max(@max(carried[0], carried[1]), carried[2]), 1.0);
+            if (randomFloat(rng) >= survival) {
+                if (stats) |s| s.roulette_killed = true;
+                return local;
+            }
+
+            compensated = div(attenuation, survival);
+            carried = div(carried, survival);
+        }
+
+        const indirect = rayColorInner(ctx, scattered, depth - 1, rng, bounce_counts_emission, carried, stats);
+        return add(local, mulVec(compensated, indirect));
+    }
+
+    if (stats) |s| s.recordScatter(rec, null, 1.0);
+    return local;
+}
+
+/// Trace four primary camera rays together through the BVH, then continue each
+/// active lane with the existing scalar path tracer. This is an opt-in first
+/// stage of ray packets; it preserves the old scalar continuation algorithm.
+fn rayColorPacketPrimary4(ctx: RenderContext, packet: RayPacket4, rng: std.Random) [4]Color {
+    var result: [4]Color = .{ Color{ 0, 0, 0 }, Color{ 0, 0, 0 }, Color{ 0, 0, 0 }, Color{ 0, 0, 0 } };
+    const packet_hit = ctx.world.hitPacket4(packet, Interval{ .min = 0.001, .max = std.math.inf(f64) });
+
+    for (0..4) |lane| {
+        if (!packet.isLaneActive(lane)) continue;
+        const ray = packet.getLane(lane);
+        if ((packet_hit.hit_mask & (@as(u32, 1) << @intCast(lane))) != 0) {
+            result[lane] = rayColorFromHit(
+                ctx,
+                ray,
+                packet_hit.records[lane],
+                ctx.max_depth,
+                rng,
+                true,
+                Color{ 1, 1, 1 },
+                null,
+            );
+        } else {
+            result[lane] = ctx.background.sample(ray.direction);
+        }
+    }
+
+    return result;
+}
+
 // ============================================================================
 // Diagnostics
 // ============================================================================
@@ -3557,6 +3912,39 @@ fn renderPixel(
     }
 
     return .{ .color = accumulated, .samples = spread.count };
+}
+
+/// Render four fixed ordinary pixels with a single 4-lane camera ray packet.
+/// This is opt-in; adaptive modes and diagnostic views keep the scalar path.
+fn renderPixelPacket4Fixed(
+    ctx: RenderContext,
+    camera: Camera,
+    x: u32,
+    y: u32,
+    samples_per_pixel: u32,
+    rng: std.Random,
+) [4]RenderedPixel {
+    var accumulated: [4]Color = .{ Color{ 0, 0, 0 }, Color{ 0, 0, 0 }, Color{ 0, 0, 0 }, Color{ 0, 0, 0 } };
+
+    var sample: u32 = 0;
+    while (sample < samples_per_pixel) : (sample += 1) {
+        var rays: [4]Ray = undefined;
+        for (0..4) |lane| {
+            rays[lane] = camera.getRay(x + @as(u32, @intCast(lane)), y, rng);
+        }
+
+        const packet = RayPacket4.init(rays);
+        const colors = rayColorPacketPrimary4(ctx, packet, rng);
+        for (0..4) |lane| {
+            accumulated[lane] = add(accumulated[lane], colors[lane]);
+        }
+    }
+
+    var result: [4]RenderedPixel = undefined;
+    for (0..4) |lane| {
+        result[lane] = .{ .color = accumulated[lane], .samples = samples_per_pixel };
+    }
+    return result;
 }
 
 /// Follow a few paths through one pixel and print each surface they touched.
@@ -4507,6 +4895,7 @@ const CliArgs = struct {
     probe: ?[2]u32 = null,
     adaptive: AdaptiveSampling,
     probe_format: ProbeFormat = .human,
+    ray_packets: bool = false,
 };
 
 /// Returns null when the program has already said everything it was asked to
@@ -4524,6 +4913,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
     var adaptive_maximum: u32 = build_options.samples_per_pixel;
     var adaptive_threshold: f64 = 0.05;
     var probe_format: ProbeFormat = .human;
+    var ray_packets = false;
 
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -4557,6 +4947,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
                 printDebugViews();
                 return error.UnknownDebugView;
             };
+        } else if (std.mem.eql(u8, arg, "--ray-packets")) {
+            ray_packets = true;
         } else if (std.mem.eql(u8, arg, "--adaptive")) {
             adaptive_enabled = true;
         } else if (std.mem.startsWith(u8, arg, "--adaptive-min=")) {
@@ -4668,7 +5060,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: std.process.Args) !?CliArgs {
         }
     }
 
-    return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe, .adaptive = adaptive, .probe_format = probe_format };
+    return CliArgs{ .scene = scene, .debug_view = debug_view, .probe = probe, .adaptive = adaptive, .probe_format = probe_format, .ray_packets = ray_packets };
 }
 
 fn printUsage() void {
@@ -4689,6 +5081,7 @@ fn printUsage() void {
         \\  --adaptive-threshold=<x>
         \\                       Relative luminance deviation to converge (default: 0.05)
         \\  --probe-format=<fmt> Probe format: human (default) or json
+        \\  --ray-packets       Use 4-lane BVH ray packets for fixed ordinary renders
         \\  -h, --help           Show this help and exit
         \\
         \\Adaptive sampling is off by default. Its parameters do not alter fixed
@@ -4855,6 +5248,7 @@ const WorkerContext = struct {
     progress: *Progress,
     debug_view: DebugView = .off,
     adaptive: AdaptiveSampling,
+    ray_packets: bool,
 };
 
 fn generateTiles(allocator: std.mem.Allocator, width: u32, height: u32, tile_size: u32) ![]Tile {
@@ -4889,6 +5283,23 @@ fn workerThread(ctx: *WorkerContext) void {
         var y = tile.start_y;
         while (y < tile.end_y) : (y += 1) {
             var x = tile.start_x;
+
+            if (ctx.ray_packets and !ctx.adaptive.enabled and ctx.debug_view == .off) {
+                while (x + 3 < tile.end_x) : (x += 4) {
+                    const packet_colors = renderPixelPacket4Fixed(
+                        ctx.render,
+                        ctx.camera.*,
+                        x,
+                        y,
+                        ctx.samples_per_pixel,
+                        rng,
+                    );
+                    for (0..4) |lane| {
+                        ctx.pixel_buffer.set(x + @as(u32, @intCast(lane)), y, packet_colors[lane]);
+                    }
+                }
+            }
+
             while (x < tile.end_x) : (x += 1) {
                 const pixel_color = renderPixel(
                     ctx.render,
@@ -5018,6 +5429,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .{ args.adaptive.minimum, args.adaptive.maximum, args.adaptive.threshold },
         );
     }
+    if (args.ray_packets) {
+        std.debug.print("Ray packets: 4-lane primary BVH traversal enabled\n", .{});
+    }
 
     if (args.probe) |p| {
         // A probe answers a question about a handful of paths, so it prints and
@@ -5078,6 +5492,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .progress = &progress,
                 .debug_view = args.debug_view,
                 .adaptive = args.adaptive,
+                .ray_packets = args.ray_packets,
             };
 
             threads[i] = try std.Thread.spawn(.{}, workerThread, .{&contexts[i]});
@@ -5114,6 +5529,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.debug.print("\rScanlines remaining: {d} ", .{camera.image_height - j});
 
             var i: u32 = 0;
+
+            if (args.ray_packets and !args.adaptive.enabled and args.debug_view == .off) {
+                while (i + 3 < camera.image_width) : (i += 4) {
+                    const packet_colors = renderPixelPacket4Fixed(render_ctx, camera, i, j, samples_per_pixel, rng);
+                    for (0..4) |lane| {
+                        try writeColor(file, io, packet_colors[lane], args.debug_view.wantsGamma());
+                    }
+                }
+            }
+
             while (i < camera.image_width) : (i += 1) {
                 const pixel_color = renderPixel(render_ctx, camera, i, j, samples_per_pixel, rng, args.debug_view, args.adaptive);
                 try writeColor(file, io, pixel_color, args.debug_view.wantsGamma());
@@ -5724,6 +6149,77 @@ test "averageRenderedPixel divides accumulated RGB by sample count" {
     try std.testing.expectApproxEqAbs(@as(f64, 4), adaptive[0], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 2), adaptive[1], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 1), adaptive[2], 1e-12);
+}
+
+test "4-lane ray packets match scalar AABB hit behavior" {
+    const box = AABB.init(
+        Interval{ .min = -1.0, .max = 1.0 },
+        Interval{ .min = -1.0, .max = 1.0 },
+        Interval{ .min = -1.0, .max = 1.0 },
+    );
+
+    const rays = [_]Ray{
+        Ray.init(Point3{ -1.5, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Ray.init(Point3{ -0.5, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Ray.init(Point3{ 0.5, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Ray.init(Point3{ 1.5, 0, -3 }, Vec3{ 0, 0, 1 }),
+    };
+    const packet = RayPacket4.init(rays);
+
+    var ray_intervals: [4]Interval = undefined;
+    const interval = Interval{ .min = 0.001, .max = std.math.inf(f64) };
+    inline for (0..4) |lane| {
+        ray_intervals[lane] = interval;
+    }
+
+    const packet_mask = box.hitPacket4(packet, ray_intervals, packet.active_mask);
+    try std.testing.expectEqual(@as(u32, 0), packet_mask & 1);
+    try std.testing.expectEqual(@as(u32, 2), packet_mask & 2);
+    try std.testing.expectEqual(@as(u32, 4), packet_mask & 4);
+    try std.testing.expectEqual(@as(u32, 0), packet_mask & 8);
+
+    inline for (0..4) |lane| {
+        try std.testing.expectEqual(box.hit(rays[lane], interval), (packet_mask & (@as(u32, 1) << @intCast(lane))) != 0);
+    }
+}
+
+test "4-lane ray packets match scalar BVH hits with inactive lanes" {
+    var primitives = [_]Primitive{
+        Primitive{ .sphere = Sphere.init(Point3{ -0.5, 0, 0 }, 0.5, Material.lambertian(Color{ 0.5, 0.5, 0.5 })) },
+        Primitive{ .sphere = Sphere.init(Point3{ 0.5, 0, 0 }, 0.5, Material.lambertian(Color{ 0.5, 0.5, 0.5 })) },
+    };
+
+    const world = try BVH.init(std.testing.allocator, &primitives);
+    defer world.deinit();
+
+    const rays = [_]Ray{
+        Ray.init(Point3{ -2.0, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Ray.init(Point3{ -0.5, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Ray.init(Point3{ 2.0, 0, -3 }, Vec3{ 0, 0, 1 }),
+        Ray.init(Point3{ 0.5, 0, -3 }, Vec3{ 0, 0, 1 }),
+    };
+
+    var packet = RayPacket4.init(rays);
+    packet.active_mask = 0b1010;
+
+    const interval = Interval{ .min = 0.001, .max = std.math.inf(f64) };
+    const packet_hit = world.hitPacket4(packet, interval);
+
+    inline for (0..4) |lane| {
+        var scalar_rec: HitRecord = undefined;
+        const scalar_hit = world.hit(rays[lane], interval, &scalar_rec);
+        const lane_should_be_active = packet.isLaneActive(lane);
+        const packet_lane_hit = (packet_hit.hit_mask & (@as(u32, 1) << @intCast(lane))) != 0;
+
+        if (lane_should_be_active) {
+            try std.testing.expectEqual(scalar_hit, packet_lane_hit);
+            if (scalar_hit and packet_lane_hit) {
+                try std.testing.expectApproxEqAbs(scalar_rec.t, packet_hit.records[lane].t, 1e-12);
+            }
+        } else {
+            try std.testing.expect(!packet_lane_hit);
+        }
+    }
 }
 
 test "fixed and adaptive RenderedPixel preserve their sample counts" {

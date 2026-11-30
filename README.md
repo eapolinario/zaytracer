@@ -168,7 +168,28 @@ zig build run -Dio=single_threaded
 
 # A different scene, at preview quality
 zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=10 -- --scene=glass-dragon
+
+# Experimental 4-lane BVH ray-packet primary rays
+zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=10 -Dmultithreading=false -- \
+  --scene=glass-bunny --ray-packets
 ```
+
+### Experimental ray packets
+
+`--ray-packets` opts fixed ordinary renders into a 4-lane primary-ray BVH path.
+Four neighboring pixel rays share vectorized AABB slab tests; their active mask
+keeps each lane's nearest hit and stops inactive lanes. Subsequent bounces remain
+on the existing scalar path, and adaptive or diagnostic renders continue to use
+scalar rendering.
+
+```bash
+zig build run -Doptimize=ReleaseFast -Dwidth=400 -Dsamples=10 \
+  -Dmultithreading=false -- --scene=glass-bunny --ray-packets
+```
+
+Use the packet mode for benchmark comparisons, not as the only rendering path.
+It is intended to make inactive-lane handling and packet/BVH equivalence visible
+before expanding packets to scatter, photon, or full-path stages.
 
 ### Adaptive per-pixel sampling
 
